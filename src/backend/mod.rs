@@ -48,8 +48,8 @@ pub const SANDBOX_CAPABILITIES: &[&str] = &[
     "FOWNER",
     "FSETID",
     "KILL",
+    "SETFCAP",
     "SETGID",
-    "SETPCAP",
     "SETUID",
 ];
 

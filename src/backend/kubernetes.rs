@@ -472,9 +472,9 @@ impl SandboxBackend for KubernetesGvisorBackend {
         });
 
         if let Err(error) = self.api.create(&PostParams::default(), &pod).await {
-            let mapped = map_kube_error(error);
-            let _ = self.delete_pod(&pod_name).await;
-            return Err(mapped);
+            // The API server did not create the Pod (for example a name
+            // collision or an admission denial), so do not delete anything.
+            return Err(map_kube_error(error));
         }
 
         if let Err(error) = self.wait_until_running(&pod_name).await {
@@ -1075,6 +1075,7 @@ mod tests {
             "SYS_CHROOT",
             "MKNOD",
             "NET_BIND_SERVICE",
+            "SETPCAP",
         ] {
             assert!(
                 !added.iter().any(|c| c == dangerous),

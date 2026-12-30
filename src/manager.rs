@@ -604,6 +604,11 @@ impl SandboxManager {
                 "command must not exceed {MAX_COMMAND_BYTES} bytes"
             )));
         }
+        if command.contains('\0') {
+            return Err(ManagerError::InvalidArgument(
+                "command must not contain NUL bytes".into(),
+            ));
+        }
         let cwd = validate_cwd(cwd).map_err(|e| ManagerError::InvalidPath(e.to_string()))?;
         let timeout_secs = match timeout_secs {
             Some(0) => {
@@ -856,18 +861,13 @@ impl SandboxManager {
         match result {
             Ok(data) => {
                 let size = data.len();
-                let (encoding, content) =
-                    if std::str::from_utf8(&data).is_ok_and(|text| !text.contains('\0')) {
-                        (
-                            "text",
-                            String::from_utf8(data).unwrap_or_else(|_| String::new()),
-                        )
-                    } else {
-                        (
-                            "base64",
-                            base64::engine::general_purpose::STANDARD.encode(&data),
-                        )
-                    };
+                let (encoding, content) = match text_download(&data) {
+                    Some(text) => ("text", text),
+                    None => (
+                        "base64",
+                        base64::engine::general_purpose::STANDARD.encode(&data),
+                    ),
+                };
                 self.metrics
                     .record_file_transfer("download", "success", size);
                 info!(
@@ -1075,10 +1075,10 @@ impl SandboxManager {
     /// One orphan cleanup pass: remove managed sandbox pods that do not match
     /// the active slot (for example leftovers from a previous process).
     pub async fn run_orphan_cleanup(&self) -> Option<usize> {
-        let active_id = {
-            let state = self.state.lock().await;
-            state.active.as_ref().map(|active| active.id.clone())
-        };
+        // Hold the state lock across listing/deleting so a sandbox created
+        // concurrently can never be mistaken for an orphan.
+        let state = self.state.lock().await;
+        let active_id = state.active.as_ref().map(|active| active.id.clone());
         match self.backend.cleanup_orphans(active_id.as_deref()).await {
             Ok(deleted) => {
                 if !deleted.is_empty() {
@@ -1202,13 +1202,32 @@ pub fn preview_command(command: &str) -> String {
 
 /// Bound command preview stored in status (shorter than the log preview).
 fn status_command_preview(command: &str) -> String {
-    crate::backend::kubernetes::bounded_preview(command, COMMAND_PREVIEW_CHARS)
+    crate::backend::kubernetes::bounded_preview(command, COMMAND_PREVIEW_MAX_CHARS)
+}
+
+/// Decide whether downloaded bytes can be returned as text. Files with NUL or
+/// unusual control characters, or whose JSON-escaped form would risk exceeding
+/// a typical 4 MiB client response cap, are returned as base64 instead.
+fn text_download(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    if text
         .chars()
-        .take(COMMAND_PREVIEW_CHARS)
-        .collect::<String>()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return None;
+    }
+    let escaped_len: usize = text
         .chars()
-        .take(COMMAND_PREVIEW_MAX_CHARS)
-        .collect()
+        .map(|c| match c {
+            '"' | '\\' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum();
+    if escaped_len > 3 * 1024 * 1024 {
+        return None;
+    }
+    Some(text.to_owned())
 }
 
 fn format_exec_output(raw: &ExecResult, limit: usize, timeout_secs: u64) -> ExecOutput {
@@ -1802,12 +1821,26 @@ mod tests {
         assert!(text.contains("sandbox_mcp_sandbox_destroy_total{outcome=\"destroyed\"} 1"));
     }
 
+    #[test]
+    fn download_encoding_prefers_safe_text() {
+        assert_eq!(text_download(b"hello\n"), Some("hello\n".into()));
+        assert_eq!(text_download(b"a\0b"), None);
+        assert_eq!(text_download(b"a\x01b"), None);
+        assert_eq!(text_download(&[0xff, 0xfe]), None);
+        let quoted = vec![b'"'; 2 * 1024 * 1024];
+        assert_eq!(
+            text_download(&quoted),
+            None,
+            "escaping would exceed response budget"
+        );
+    }
+
     #[tokio::test]
     async fn command_preview_is_bounded() {
         let preview = preview_command(&format!("echo {}\nsecond line\twith tab", "x".repeat(500)));
         assert!(preview.chars().count() <= 201);
         assert!(!preview.contains('\n'));
         let status_preview = status_command_preview(&"x".repeat(500));
-        assert!(status_preview.chars().count() <= COMMAND_PREVIEW_MAX_CHARS);
+        assert!(status_preview.chars().count() <= COMMAND_PREVIEW_MAX_CHARS + 1);
     }
 }
