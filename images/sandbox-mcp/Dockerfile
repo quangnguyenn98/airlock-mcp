@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Multi-stage static build of sandbox-mcp for a non-root distroless runtime.
 #
 # - Multi-arch: linux/amd64 and linux/arm64 (pinned multi-arch index digests).
@@ -12,10 +13,19 @@ RUN apk add --no-cache gcc make musl-dev perl
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+
+# Prefetch and compile dependencies against stub sources. This layer is cached
+# by BuildKit/registry layer cache (for example type=gha) as long as the
+# manifests and lockfile do not change, so source-only changes only rebuild
+# the local crate.
+RUN mkdir -p src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && : > src/lib.rs \
+    && cargo build --release --locked \
+    && rm -rf src
+
 COPY src ./src
 
-# The alpine rust image targets *-unknown-linux-musl natively, so the resulting
-# binary is statically linked for each build platform (amd64 / arm64).
 RUN cargo build --release --locked
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
