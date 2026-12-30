@@ -12,7 +12,7 @@
 FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node
 
 # Python 3.12 + pip + venv on Debian bookworm slim.
-FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017
 
 LABEL org.opencontainers.image.title="sandbox-image" \
       org.opencontainers.image.description="Multi-language sandbox rootfs for sandbox-mcp (gVisor)" \
