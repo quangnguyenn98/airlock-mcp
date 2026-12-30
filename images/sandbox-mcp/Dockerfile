@@ -26,7 +26,14 @@ RUN mkdir -p src \
 
 COPY src ./src
 
-RUN cargo build --release --locked
+# Source files can have mtimes older than the stub build artifacts, which makes
+# Cargo consider the stub binary up to date. Force a rebuild of the local
+# package and verify we did not ship the dependency-prefetch stub.
+RUN touch src/main.rs src/lib.rs \
+    && cargo clean --release -p sandbox-mcp \
+    && cargo build --release --locked \
+    && ./target/release/sandbox-mcp --version | grep -q '^sandbox-mcp ' \
+    && test "$(stat -c%s target/release/sandbox-mcp)" -gt 1000000
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
