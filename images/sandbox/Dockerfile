@@ -1,0 +1,69 @@
+# Multi-language sandbox image for gVisor sandboxes.
+#
+# - Multi-arch: linux/amd64 and linux/arm64 (pinned multi-arch index digests).
+# - Runs as root inside gVisor by design so apt-get, pip, and npm work; the
+#   rootfs is writable and ephemeral, and the pod has no host mounts, no
+#   ServiceAccount token, and no access to private cluster networks.
+# - The entrypoint is `sleep infinity`; commands are executed via `kubectl`
+#   style `pods/exec`, not a long-lived daemon.
+
+# Node.js 22 LTS binaries (official Node image) are copied into the Python
+# image so both runtimes are pinned while sharing one Debian bookworm base.
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node
+
+# Python 3.12 + pip + venv on Debian bookworm slim.
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
+
+LABEL org.opencontainers.image.title="sandbox-image" \
+      org.opencontainers.image.description="Multi-language sandbox rootfs for sandbox-mcp (gVisor)" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/quangnguyenn98/sandbox-mcp"
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -sf ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        file \
+        git \
+        jq \
+        less \
+        procps \
+        ripgrep \
+        unzip \
+        wget \
+        xz-utils \
+        zip \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip --version \
+    && python3 -m venv /tmp/venv-check \
+    && rm -rf /tmp/venv-check \
+    && node --version \
+    && npm --version \
+    && git --version \
+    && rg --version \
+    && jq --version
+
+# Root inside gVisor with a writable ephemeral rootfs. HOME and TMPDIR are
+# also set by the pod spec; defaults here keep interactive use consistent.
+ENV HOME=/workspace \
+    TMPDIR=/tmp \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN mkdir -p /workspace /tmp \
+    && chmod 1777 /tmp \
+    && chmod 0755 /workspace
+
+WORKDIR /workspace
+
+# No long-lived service: the pod is kept alive and `sandbox-mcp` execs into it.
+CMD ["sleep", "infinity"]
