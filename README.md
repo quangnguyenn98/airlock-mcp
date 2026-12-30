@@ -147,7 +147,7 @@ table). Secrets are never passed as flags.
 | `--exec-default-timeout-secs` | `SANDBOX_MCP_EXEC_DEFAULT_TIMEOUT_SECS` | `120` | Default `sandbox_exec` timeout |
 | `--exec-max-timeout-secs` | `SANDBOX_MCP_EXEC_MAX_TIMEOUT_SECS` | `600` | Max accepted timeout; ceiling 600 |
 | `--max-output-bytes` | `SANDBOX_MCP_MAX_OUTPUT_BYTES` | `262144` | Combined stdout+stderr cap (256 KiB) |
-| `--max-file-bytes` | `SANDBOX_MCP_MAX_FILE_BYTES` | `2097152` | Upload/download cap (2 MiB) |
+| `--max-file-bytes` | `SANDBOX_MCP_MAX_FILE_BYTES` | `2097152` | Upload/download cap (default 2 MiB; up to 10 MiB) |
 | `--max-request-bytes` | `SANDBOX_MCP_MAX_REQUEST_BYTES` | `8388608` | MCP HTTP request body cap (fits base64 upload) |
 | `--create-timeout-secs` | `SANDBOX_MCP_CREATE_TIMEOUT_SECS` | `90` | Wait for sandbox Pod readiness |
 | `--cpu-request` / `--cpu-limit` | `SANDBOX_MCP_CPU_REQUEST` / `SANDBOX_MCP_CPU_LIMIT` | `100m` / `2` | Sandbox container resources |
@@ -180,8 +180,8 @@ returned as MCP `isError: true` results whose text is JSON:
 |---|---|---|
 | `sandbox_create` | `label?` (string) | Creates a sandbox if none is active, or returns the active one (`created: false`). Returns `sandbox_id`, `label`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`. |
 | `sandbox_exec` | `sandbox_id?`, `command`, `cwd?`, `timeout?` | Runs `bash -lc <command>` in a fresh shell (filesystem persists). `cwd` defaults to `/workspace` and must stay under `/workspace`. Output is capped at 256 KiB combined (stdout+stderr) with a truncation marker. Default timeout 120 s, max 600 s; timed-out commands are killed. Returns `sandbox_id`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, `truncated`, `stdout_bytes`, `stderr_bytes`. |
-| `sandbox_upload` | `sandbox_id?`, `path`, `content`, `encoding?` | Writes a file under `/workspace`. `path` is relative to `/workspace`; absolute paths, `.`/`..`, empty components, symlink escapes, and non-regular targets are rejected. `encoding` is `text` (default) or `base64`. Max 2 MiB per file; parent directories are created safely. Returns `sandbox_id`, `path`, `size_bytes`, `encoding`. |
-| `sandbox_download` | `sandbox_id?`, `path` | Reads a file under `/workspace` (same path and 2 MiB limits/symlink rejection). Returns text when valid UTF-8 without NUL, otherwise base64: `sandbox_id`, `path`, `size_bytes`, `encoding`, `content`. |
+| `sandbox_upload` | `sandbox_id?`, `path`, `content`, `encoding?` | Writes a file under `/workspace`. `path` is relative to `/workspace`; absolute paths, `.`/`..`, empty components, symlink escapes, and non-regular targets are rejected. `encoding` is `text` (default) or `base64`. Default max 2 MiB per file (configurable up to 10 MiB); parent directories are created safely. Returns `sandbox_id`, `path`, `size_bytes`, `encoding`. |
+| `sandbox_download` | `sandbox_id?`, `path` | Reads a file under `/workspace` (same path limits and symlink rejection). Text files return JSON: `sandbox_id`, `path`, `size_bytes`, `encoding: "text"`, `content`. Binary files return a metadata text block (`sandbox_id`, `path`, `size_bytes`, `encoding: "base64"`, `mime_type`, `resource_uri`) plus an MCP embedded resource blob (`type: "resource"`) so clients that materialize embedded resources can save it as an attachment without base64 entering the model context. |
 | `sandbox_status` | `sandbox_id?` | Reports `exists`, pod `phase`, `label`, `created_at`, `idle_seconds`, idle/max expiry timestamps, `limits`, and `last_exec` (bounded command preview, exit code, duration, timeout, truncation, outcome). If the Pod disappeared, reports `exists: false` and clears the slot. |
 | `sandbox_destroy` | `sandbox_id?` | Deletes the sandbox Pod and all processes/files immediately. Idempotent: returns `existed: false, destroyed: false` when nothing matches. |
 
@@ -200,7 +200,7 @@ Execution details:
 
 Limits at a glance: 1 active sandbox; 2 CPU / 2 GiB RAM; 4 GiB `/workspace`,
 1 GiB `/tmp`, ~6 GiB ephemeral-storage; exec 120 s default / 600 s max; output
-256 KiB; files 2 MiB; idle TTL 30 min; max lifetime 4 h.
+256 KiB; files 2 MiB default (configurable up to 10 MiB); idle TTL 30 min; max lifetime 4 h.
 
 ## Observability
 

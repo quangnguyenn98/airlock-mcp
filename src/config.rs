@@ -255,8 +255,8 @@ impl Config {
         if !(1024..=16 * 1024 * 1024).contains(&self.max_output_bytes) {
             return err("max output bytes must be between 1 KiB and 16 MiB".into());
         }
-        if !(1..=8 * 1024 * 1024).contains(&self.max_file_bytes) {
-            return err("max file bytes must be between 1 byte and 8 MiB".into());
+        if !(1..=10 * 1024 * 1024).contains(&self.max_file_bytes) {
+            return err("max file bytes must be between 1 byte and 10 MiB".into());
         }
         let min_request = self.max_file_bytes.div_ceil(3) * 4 + 4096;
         if self.max_request_bytes < min_request {
@@ -447,6 +447,15 @@ mod tests {
 
         let mut c = config();
         c.memory_limit = "2 GB".into();
+        assert!(c.validate().is_err());
+
+        let mut c = config();
+        c.max_file_bytes = 10 * 1024 * 1024;
+        c.max_request_bytes = 16 * 1024 * 1024;
+        assert!(c.validate().is_ok());
+
+        let mut c = config();
+        c.max_file_bytes = 10 * 1024 * 1024 + 1;
         assert!(c.validate().is_err());
     }
 

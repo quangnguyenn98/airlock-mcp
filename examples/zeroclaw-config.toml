@@ -14,7 +14,9 @@ url = "http://sandbox-mcp:8080/mcp"
 # lower SANDBOX_MCP_EXEC_MAX_TIMEOUT_SECS so the server replies before the
 # client timeout.
 tool_timeout_secs = 600
-# 4 MiB is enough for a 2 MiB file returned as base64 (~2.8 MiB encoded).
+# 4 MiB is enough for a 2 MiB file returned as an embedded resource blob (~2.8 MiB encoded).
+# Binary sandbox_download results carry an MCP embedded resource blob so clients like
+# ZeroClaw materialize the file as an attachment instead of base64 entering the model context.
 max_response_bytes = 4194304
 
 [mcp.servers.headers]

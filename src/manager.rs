@@ -1213,8 +1213,9 @@ fn status_command_preview(command: &str) -> String {
 }
 
 /// Decide whether downloaded bytes can be returned as text. Files with NUL or
-/// unusual control characters, or whose JSON-escaped form would risk exceeding
-/// a typical 4 MiB client response cap, are returned as base64 instead.
+/// unusual control characters, or whose JSON-escaped form would be large enough
+/// to crowd the model context, are returned as an embedded resource blob
+/// instead.
 fn text_download(data: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(data).ok()?;
     if text

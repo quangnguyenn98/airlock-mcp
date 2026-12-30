@@ -25,9 +25,14 @@ With ZeroClaw v0.9.1's `transport = "http"` client:
   when you have one and destroy it when the task is done.
 - Tool names registered in ZeroClaw are `<server_name>__<tool_name>`, for
   example `sandbox_personal__sandbox_exec` (separator is `__`).
-- The client's `max_response_bytes` caps the response body. `sandbox_download`
-  returns at most 2 MiB of file data (base64 for binary), about 2.8 MiB encoded,
-  so `4194304` (4 MiB) is sufficient.
+- The client's `max_response_bytes` caps the response body. Binary
+  `sandbox_download` results return an MCP embedded resource blob (base64 on the
+  wire, ~4/3 of the file size plus JSON metadata). With the default 2 MiB file
+  cap, `4194304` (4 MiB) is sufficient. ZeroClaw v0.9.1 materializes embedded
+  resource blobs into the workspace as attachments (up to 10 MiB per file and
+  aggregate) without putting base64 into the model context; to transfer files up
+  to 10 MiB, raise `SANDBOX_MCP_MAX_FILE_BYTES` and `SANDBOX_MCP_MAX_REQUEST_BYTES`
+  to fit base64 and set `max_response_bytes = 16777216` (16 MiB).
 - ZeroClaw validates `tool_timeout_secs` with a maximum of **600 seconds**.
   `sandbox_exec` itself allows up to 600 s, so a command that runs the full
   600 s can hit the client timeout before the server replies. Either keep
@@ -47,7 +52,7 @@ name = "sandbox_personal"          # tools appear as sandbox_personal__sandbox_*
 transport = "http"
 url = "http://sandbox-mcp:8080/mcp" # or http://sandbox-mcp.<namespace>.svc.cluster.local:8080/mcp
 tool_timeout_secs = 600            # client maximum; see note above
-max_response_bytes = 4194304       # 4 MiB, enough for a 2 MiB base64 download
+max_response_bytes = 4194304       # 4 MiB: fits a 2 MiB binary download as an embedded resource (raise for larger caps)
 
 [mcp.servers.headers]
 Authorization = "Bearer {{ .sandbox_mcp_token }}"   # replace with your templating/secret mechanism
