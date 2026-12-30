@@ -5,7 +5,7 @@
 #   static binary that runs on distroless/static.
 # - Runs as the distroless nonroot user (uid 65532), read-only rootfs, no shell.
 
-FROM rust:1.99.1-alpine@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383 AS builder
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
 
 RUN apk add --no-cache gcc make musl-dev perl
 
