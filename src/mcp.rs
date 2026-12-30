@@ -1,0 +1,615 @@
+//! MCP tool surface implemented with `rmcp`.
+//!
+//! Six tools are exposed: `sandbox_create`, `sandbox_exec`, `sandbox_upload`,
+//! `sandbox_download`, `sandbox_status`, and `sandbox_destroy`. Inputs are
+//! described with JSON Schema generated from `serde`/`schemars` types. Tool
+//! errors are returned as `isError: true` results with structured JSON so the
+//! model can see and correct them.
+
+use std::sync::Arc;
+
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler,
+    handler::server::common::schema_for_input,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
+    },
+    service::RequestContext,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::manager::{ManagerError, SandboxManager, TransferEncoding};
+
+pub const TOOL_CREATE: &str = "sandbox_create";
+pub const TOOL_EXEC: &str = "sandbox_exec";
+pub const TOOL_UPLOAD: &str = "sandbox_upload";
+pub const TOOL_DOWNLOAD: &str = "sandbox_download";
+pub const TOOL_STATUS: &str = "sandbox_status";
+pub const TOOL_DESTROY: &str = "sandbox_destroy";
+
+const INSTRUCTIONS: &str = "Tools for running untrusted code in an isolated gVisor sandbox on Kubernetes. \
+Call sandbox_create before sandbox_exec/upload/download. Only one sandbox is active at a time; pass \
+sandbox_id when you have one, otherwise the active sandbox is used. Files live under /workspace and \
+persist across calls until the sandbox is destroyed or its idle/max lifetime expires. Commands run as \
+root inside the sandbox, but the sandbox has no credentials, no host mounts, and no access to private \
+cluster networks; do not place secrets in it.";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateArgs {
+    /// Optional short human-readable label stored with the sandbox.
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExecArgs {
+    /// Sandbox to use. Optional when a single sandbox is active; if provided
+    /// it must match the active sandbox id.
+    sandbox_id: Option<String>,
+    /// Shell command executed as `bash -lc <command>` in a fresh shell.
+    command: String,
+    /// Working directory under `/workspace` (absolute `/workspace/...` or
+    /// relative). Defaults to `/workspace`. Escapes outside `/workspace` are
+    /// rejected.
+    cwd: Option<String>,
+    /// Timeout in seconds. Defaults to the server default (120s) and must not
+    /// exceed the server maximum (600s).
+    timeout: Option<u64>,
+}
+
+/// Encoding for `sandbox_upload` content.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum UploadEncoding {
+    #[default]
+    Text,
+    Base64,
+}
+
+impl schemars::JsonSchema for UploadEncoding {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "UploadEncoding".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "enum": ["text", "base64"],
+            "description": "Content encoding: text (default) or base64."
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UploadArgs {
+    /// Sandbox to use. Optional when a single sandbox is active.
+    sandbox_id: Option<String>,
+    /// Destination path relative to `/workspace`. Absolute paths, `.`/`..`,
+    /// empty components, and symlink escapes are rejected.
+    path: String,
+    /// File content as UTF-8 text or standard base64.
+    content: String,
+    /// Content encoding: `text` (default) or `base64`.
+    #[serde(default)]
+    encoding: UploadEncoding,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DownloadArgs {
+    /// Sandbox to use. Optional when a single sandbox is active.
+    sandbox_id: Option<String>,
+    /// File path relative to `/workspace`. Symlink escapes are rejected.
+    path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StatusArgs {
+    /// Sandbox to inspect. Optional; if provided it must match the active
+    /// sandbox id (otherwise the result reports `exists: false`).
+    sandbox_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DestroyArgs {
+    /// Sandbox to destroy. Optional; if provided it must match the active
+    /// sandbox id. Destroying a missing sandbox is idempotent.
+    sandbox_id: Option<String>,
+}
+
+struct ToolFailure {
+    code: &'static str,
+    message: String,
+}
+
+impl From<ManagerError> for ToolFailure {
+    fn from(error: ManagerError) -> Self {
+        Self {
+            code: error.code(),
+            message: error.public_message(),
+        }
+    }
+}
+
+impl ToolFailure {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: "INVALID_ARGUMENTS",
+            message: message.into(),
+        }
+    }
+}
+
+/// `rmcp` server handler backed by [`SandboxManager`].
+#[derive(Clone)]
+pub struct McpHandler {
+    manager: Arc<SandboxManager>,
+}
+
+impl McpHandler {
+    #[must_use]
+    pub fn new(manager: Arc<SandboxManager>) -> Self {
+        Self { manager }
+    }
+
+    fn tool_definitions(&self) -> Vec<Tool> {
+        let config = self.manager.config();
+        let max_output_kib = config.max_output_bytes / 1024;
+        let max_file_kib = config.max_file_bytes / 1024;
+        let default_timeout = config.exec_default_timeout.as_secs();
+        let max_timeout = config.exec_max_timeout.as_secs();
+        let idle_minutes = config.idle_ttl.as_secs() / 60;
+        let max_hours = config.max_lifetime.as_secs() / 3600;
+        let limits = &config.limits;
+
+        let create_schema = schema_for_input::<CreateArgs>().expect("create schema");
+        let exec_schema = schema_for_input::<ExecArgs>().expect("exec schema");
+        let upload_schema = schema_for_input::<UploadArgs>().expect("upload schema");
+        let download_schema = schema_for_input::<DownloadArgs>().expect("download schema");
+        let status_schema = schema_for_input::<StatusArgs>().expect("status schema");
+        let destroy_schema = schema_for_input::<DestroyArgs>().expect("destroy schema");
+
+        vec![
+            Tool::new(
+                TOOL_CREATE,
+                format!(
+                    "Create or return the active isolated gVisor sandbox for running untrusted code. \
+Only one sandbox can be active at a time: if one already exists it is returned with created=false. \
+Limits: {} CPU, {} memory, /workspace {} (emptyDir), /tmp {}; idle TTL {} minutes; max lifetime {} hours. \
+The sandbox starts empty and is destroyed automatically on expiry or via sandbox_destroy.",
+                    limits.cpu_limit,
+                    limits.memory_limit,
+                    limits.workspace_size_limit,
+                    limits.tmp_size_limit,
+                    idle_minutes,
+                    max_hours
+                ),
+                create_schema,
+            )
+            .with_annotations(ToolAnnotations::new().destructive(false).idempotent(true)),
+            Tool::new(
+                TOOL_EXEC,
+                format!(
+                    "Run a command inside the active sandbox as `bash -lc <command>` in a fresh shell. \
+The working directory defaults to /workspace and files persist between calls. Commands run as root \
+inside gVisor but the sandbox has no credentials, PVC, or cluster-network access. Combined stdout+stderr \
+returned is capped at {max_output_kib} KiB with a truncation marker. Default timeout {default_timeout}s, \
+maximum {max_timeout}s; timed-out commands are killed. Returns exit_code, duration_ms, stdout, stderr, \
+timed_out, and truncated."
+                ),
+                exec_schema,
+            )
+            .with_annotations(ToolAnnotations::new().destructive(true).idempotent(false)),
+            Tool::new(
+                TOOL_UPLOAD,
+                format!(
+                    "Write a file under /workspace in the active sandbox, creating parent directories safely. \
+path must be relative to /workspace; absolute paths, '.'/'..' components, symlink escapes, and host \
+paths are rejected. Maximum file size {max_file_kib} KiB. encoding is 'text' (default) or 'base64' for \
+binary data. Returns the path, decoded size, and encoding."
+                ),
+                upload_schema,
+            )
+            .with_annotations(ToolAnnotations::new().destructive(false).idempotent(false)),
+            Tool::new(
+                TOOL_DOWNLOAD,
+                format!(
+                    "Read a file under /workspace from the active sandbox. Maximum file size {max_file_kib} KiB. \
+Symlink and path escapes are rejected. Returns content as text when the bytes are valid UTF-8 without NUL, \
+otherwise as standard base64."
+                ),
+                download_schema,
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true)),
+            Tool::new(
+                TOOL_STATUS,
+                "Report whether a sandbox exists, its pod phase, creation time, idle/max lifetime deadlines, \
+resource limits, and the most recent exec summary (bounded command preview, exit code, duration, timeout, \
+truncation)."
+                    .to_owned(),
+                status_schema,
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true)),
+            Tool::new(
+                TOOL_DESTROY,
+                "Immediately delete the active sandbox pod and all processes and files in it. Idempotent: \
+returns existed=false, destroyed=false when no matching sandbox is active."
+                    .to_owned(),
+                destroy_schema,
+            )
+            .with_annotations(ToolAnnotations::new().destructive(true).idempotent(true)),
+        ]
+    }
+
+    async fn dispatch(&self, name: &str, args: Value) -> Result<Value, ToolFailure> {
+        match name {
+            TOOL_CREATE => {
+                let args: CreateArgs = parse_args(args)?;
+                let output = self.manager.create(args.label).await?;
+                to_value(&output)
+            }
+            TOOL_EXEC => {
+                let args: ExecArgs = parse_args(args)?;
+                if args.command.trim().is_empty() {
+                    return Err(ToolFailure::invalid("command must not be empty"));
+                }
+                let output = self
+                    .manager
+                    .exec(
+                        args.sandbox_id.as_deref(),
+                        args.command,
+                        args.cwd.as_deref(),
+                        args.timeout,
+                    )
+                    .await?;
+                to_value(&output)
+            }
+            TOOL_UPLOAD => {
+                let args: UploadArgs = parse_args(args)?;
+                let encoding = match args.encoding {
+                    UploadEncoding::Text => TransferEncoding::Text,
+                    UploadEncoding::Base64 => TransferEncoding::Base64,
+                };
+                let output = self
+                    .manager
+                    .upload(
+                        args.sandbox_id.as_deref(),
+                        &args.path,
+                        &args.content,
+                        encoding,
+                    )
+                    .await?;
+                to_value(&output)
+            }
+            TOOL_DOWNLOAD => {
+                let args: DownloadArgs = parse_args(args)?;
+                let output = self
+                    .manager
+                    .download(args.sandbox_id.as_deref(), &args.path)
+                    .await?;
+                to_value(&output)
+            }
+            TOOL_STATUS => {
+                let args: StatusArgs = parse_args(args)?;
+                let output = self.manager.status(args.sandbox_id.as_deref()).await?;
+                to_value(&output)
+            }
+            TOOL_DESTROY => {
+                let args: DestroyArgs = parse_args(args)?;
+                let output = self.manager.destroy(args.sandbox_id.as_deref()).await?;
+                to_value(&output)
+            }
+            other => Err(ToolFailure {
+                code: "UNKNOWN_TOOL",
+                message: format!("unknown tool: {other}"),
+            }),
+        }
+    }
+}
+
+fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ToolFailure> {
+    serde_json::from_value(args).map_err(|error| {
+        let message = error.to_string();
+        let message: String = message.chars().take(400).collect();
+        ToolFailure::invalid(format!("invalid arguments: {message}"))
+    })
+}
+
+fn to_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<Value, ToolFailure> {
+    serde_json::to_value(value).map_err(|error| ToolFailure {
+        code: "INTERNAL_ERROR",
+        message: format!("failed to encode tool result: {error}"),
+    })
+}
+
+fn success_result(value: &Value) -> CallToolResponse {
+    // A single text block keeps responses small and compatible with clients
+    // that do not understand `structuredContent`. The text is JSON.
+    CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into()
+}
+
+fn error_result(failure: &ToolFailure) -> CallToolResponse {
+    let payload = json!({
+        "error": {
+            "code": failure.code,
+            "message": failure.message,
+        }
+    });
+    CallToolResult::error(vec![ContentBlock::text(payload.to_string())]).into()
+}
+
+impl ServerHandler for McpHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "sandbox-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
+        std::future::ready(Ok(ListToolsResult::with_all_items(self.tool_definitions())))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == name)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let name = request.name.as_ref();
+        if !matches!(
+            name,
+            TOOL_CREATE | TOOL_EXEC | TOOL_UPLOAD | TOOL_DOWNLOAD | TOOL_STATUS | TOOL_DESTROY
+        ) {
+            return Err(McpError::invalid_params(
+                format!("unknown tool: {name}"),
+                None,
+            ));
+        }
+        let args = request
+            .arguments
+            .map_or_else(|| Value::Object(serde_json::Map::new()), Value::Object);
+        let response = match self.dispatch(name, args).await {
+            Ok(value) => success_result(&value),
+            Err(failure) => error_result(&failure),
+        };
+        Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ResourceLimits;
+    use crate::backend::fake::FakeBackend;
+    use crate::manager::ManagerConfig;
+    use crate::metrics::Metrics;
+    use std::time::Duration;
+
+    fn handler() -> (McpHandler, Arc<FakeBackend>) {
+        let backend = Arc::new(FakeBackend::new());
+        let config = ManagerConfig {
+            idle_ttl: Duration::from_mins(30),
+            max_lifetime: Duration::from_hours(4),
+            cleanup_interval: Duration::from_secs(30),
+            exec_default_timeout: Duration::from_secs(120),
+            exec_max_timeout: Duration::from_secs(600),
+            max_output_bytes: 262_144,
+            max_file_bytes: 2 * 1024 * 1024,
+            limits: ResourceLimits::default(),
+        };
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let manager = SandboxManager::new(Arc::clone(&backend) as _, config, metrics);
+        (McpHandler::new(manager), backend)
+    }
+
+    fn tool_text(response: CallToolResponse) -> (bool, String) {
+        let CallToolResponse::Complete(result) = response else {
+            panic!("expected complete result");
+        };
+        let text = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (result.is_error.unwrap_or(false), text)
+    }
+
+    #[test]
+    fn tools_have_expected_names_and_object_schemas() {
+        let (handler, _) = handler();
+        let tools = handler.tool_definitions();
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            vec![
+                TOOL_CREATE,
+                TOOL_EXEC,
+                TOOL_UPLOAD,
+                TOOL_DOWNLOAD,
+                TOOL_STATUS,
+                TOOL_DESTROY
+            ]
+        );
+        for tool in &tools {
+            assert_eq!(
+                tool.input_schema.get("type"),
+                Some(&Value::String("object".into())),
+                "{} schema",
+                tool.name
+            );
+            assert!(tool.description.as_ref().is_some_and(|d| !d.is_empty()));
+        }
+        let exec = tools.iter().find(|t| t.name == TOOL_EXEC).unwrap();
+        let properties = exec
+            .input_schema
+            .get("properties")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        for field in ["sandbox_id", "command", "cwd", "timeout"] {
+            assert!(properties.contains_key(field), "missing {field}");
+        }
+        assert!(exec.description.as_ref().unwrap().contains("600"));
+        let upload = tools.iter().find(|t| t.name == TOOL_UPLOAD).unwrap();
+        let upload_props = upload
+            .input_schema
+            .get("properties")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(upload_props["encoding"]["enum"], json!(["text", "base64"]));
+    }
+
+    #[tokio::test]
+    async fn dispatch_create_exec_upload_download_status_destroy() {
+        let (handler, backend) = handler();
+        let created = handler
+            .dispatch(TOOL_CREATE, json!({"label": "task-1"}))
+            .await
+            .ok()
+            .unwrap();
+        let sandbox_id = created["sandbox_id"].as_str().unwrap().to_owned();
+        assert!(created["created"].as_bool().unwrap());
+        assert_eq!(created["label"], "task-1");
+        assert_eq!(created["limits"]["cpu_limit"], "2");
+        assert_eq!(created["idle_ttl_seconds"], 1800);
+        assert_eq!(created["max_lifetime_seconds"], 14_400);
+
+        backend.push_exec_result(Ok(crate::backend::ExecResult {
+            exit_code: Some(0),
+            stdout: b"hi\n".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: false,
+            duration: Duration::from_millis(3),
+        }));
+        let exec = handler
+            .dispatch(
+                TOOL_EXEC,
+                json!({"sandbox_id": sandbox_id, "command": "echo hi", "cwd": "sub", "timeout": 20}),
+            )
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(exec["exit_code"], 0);
+        assert_eq!(exec["stdout"], "hi\n");
+        assert_eq!(exec["timed_out"], false);
+
+        let upload = handler
+            .dispatch(
+                TOOL_UPLOAD,
+                json!({"path": "dir/a.txt", "content": "aGVsbG8=", "encoding": "base64"}),
+            )
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(upload["size_bytes"], 5);
+
+        let download = handler
+            .dispatch(TOOL_DOWNLOAD, json!({"path": "dir/a.txt"}))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(download["encoding"], "text");
+        assert_eq!(download["content"], "hello");
+
+        let status = handler
+            .dispatch(TOOL_STATUS, json!({"sandbox_id": sandbox_id}))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(status["exists"], true);
+        assert_eq!(status["phase"], "Running");
+        assert_eq!(status["last_exec"]["exit_code"], 0);
+
+        let destroyed = handler
+            .dispatch(TOOL_DESTROY, json!({"sandbox_id": sandbox_id}))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(destroyed["existed"], true);
+        assert_eq!(destroyed["destroyed"], true);
+
+        let status = handler.dispatch(TOOL_STATUS, json!({})).await.ok().unwrap();
+        assert_eq!(status["exists"], false);
+    }
+
+    #[tokio::test]
+    async fn dispatch_errors_are_structured() {
+        let (handler, _) = handler();
+        let failure = handler
+            .dispatch(TOOL_EXEC, json!({"command": "ls"}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failure.code, "NO_ACTIVE_SANDBOX");
+
+        handler.dispatch(TOOL_CREATE, json!({})).await.ok().unwrap();
+
+        let failure = handler
+            .dispatch(TOOL_EXEC, json!({"command": "ls", "unknown": true}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failure.code, "INVALID_ARGUMENTS");
+
+        let failure = handler
+            .dispatch(TOOL_UPLOAD, json!({"path": "../x", "content": "x"}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failure.code, "INVALID_PATH");
+
+        let failure = handler
+            .dispatch(
+                TOOL_UPLOAD,
+                json!({"path": "x", "content": "!!!" , "encoding": "base64"}),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failure.code, "INVALID_ARGUMENTS");
+    }
+
+    #[test]
+    fn result_helpers_produce_text_json_and_is_error() {
+        let (is_error, text) = tool_text(success_result(&json!({"ok": true})));
+        assert!(!is_error);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["ok"], true);
+
+        let (is_error, text) = tool_text(error_result(&ToolFailure {
+            code: "INVALID_PATH",
+            message: "bad path".into(),
+        }));
+        assert!(is_error);
+        let payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(payload["error"]["code"], "INVALID_PATH");
+        assert_eq!(payload["error"]["message"], "bad path");
+    }
+}
