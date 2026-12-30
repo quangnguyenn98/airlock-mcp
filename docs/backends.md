@@ -80,7 +80,7 @@ Contract notes:
   (`python3 -I -B -c ...`). The helper walks path components from `/workspace`
   with `O_NOFOLLOW` + `dir_fd`, creates parent directories mode 0700, writes
   files mode 0600, rejects symlinks/directories/non-regular files, and enforces
-  the 2 MiB limit. This avoids shell-quoting issues and symlink escapes.
+  the configured per-file size limit. This avoids shell-quoting issues and symlink escapes.
 - `destroy` deletes the deterministic Pod with grace period 0. `status` gets
   the Pod and maps 404 to `exists: false`. `cleanup_orphans` lists Pods labeled
   `app.kubernetes.io/managed-by=sandbox-mcp` and deletes any not matching the

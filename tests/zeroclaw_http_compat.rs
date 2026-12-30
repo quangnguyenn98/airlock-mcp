@@ -322,6 +322,41 @@ async fn zeroclaw_http_transport_handshake_and_tool_flow() {
     assert_eq!(downloaded["encoding"], "text");
     assert_eq!(downloaded["content"], "hello world");
 
+    // Binary downloads return metadata text plus an MCP embedded resource blob.
+    let binary = b"\x00\x00\x00\x18ftypmp42";
+    server
+        .backend
+        .put_file(&sandbox_id, "clips/demo.mp4", binary);
+    let (status, _, body) = post(
+        &client,
+        &url,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {"name": "sandbox_download", "arguments": {"path": "clips/demo.mp4"}}
+        }),
+        Some(&session),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response = first_jsonrpc_from_sse(&body);
+    let content = &response["result"]["content"];
+    assert_eq!(content[0]["type"], "text");
+    let metadata: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["encoding"], "base64");
+    assert_eq!(metadata["mime_type"], "video/mp4");
+    assert_eq!(metadata["size_bytes"], binary.len());
+    assert!(metadata.get("content").is_none());
+    assert_eq!(content[1]["type"], "resource");
+    assert_eq!(content[1]["resource"]["mimeType"], "video/mp4");
+    assert_eq!(
+        content[1]["resource"]["uri"],
+        format!("sandbox://{sandbox_id}/clips/demo.mp4")
+    );
+    assert_eq!(content[1]["resource"]["blob"], "AAAAGGZ0eXBtcDQy");
+
     let (is_error, status_out) =
         tool_call(&client, &url, &session, 8, "sandbox_status", json!({})).await;
     assert!(!is_error);

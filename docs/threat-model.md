@@ -82,7 +82,8 @@ ephemeral (inside the sandbox Pod).
 - The sandbox Pod has no ServiceAccount token projected, no PVC, and no mounts
   from the caller or host.
 - The sandbox starts empty. Files cross the boundary only through
-  `sandbox_upload` / `sandbox_download`, limited to 2 MiB per file, with paths
+  `sandbox_upload` / `sandbox_download`, limited to a configurable per-file bytes
+  cap (default 2 MiB) with paths
   relative to `/workspace` (absolute paths, `.`/`..`, empty components,
   backslashes, control characters rejected). Inside the sandbox, a Python
   helper walks path components with `O_NOFOLLOW` and directory file descriptors

@@ -13,8 +13,8 @@ use rmcp::{
     handler::server::common::schema_for_input,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-        ToolAnnotations,
+        ListToolsResult, PaginatedRequestParams, ResourceContents, ServerCapabilities,
+        ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -22,7 +22,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::manager::{ManagerError, SandboxManager, TransferEncoding};
+use crate::manager::{DownloadOutput, ManagerError, SandboxManager, TransferEncoding};
 
 pub const TOOL_CREATE: &str = "sandbox_create";
 pub const TOOL_EXEC: &str = "sandbox_exec";
@@ -36,7 +36,9 @@ Call sandbox_create before sandbox_exec/upload/download. Only one sandbox is act
 sandbox_id when you have one, otherwise the active sandbox is used. Files live under /workspace and \
 persist across calls until the sandbox is destroyed or its idle/max lifetime expires. Commands run as \
 root inside the sandbox, but the sandbox has no credentials, no host mounts, and no access to private \
-cluster networks; do not place secrets in it.";
+cluster networks; do not place secrets in it. Binary files downloaded with sandbox_download return an \
+MCP embedded resource blob so clients can materialize them as attachments without base64 entering the \
+model context.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -227,8 +229,11 @@ binary data. Returns the path, decoded size, and encoding."
                 TOOL_DOWNLOAD,
                 format!(
                     "Read a file under /workspace from the active sandbox. Maximum file size {max_file_kib} KiB. \
-Symlink and path escapes are rejected. Returns content as text when the bytes are valid UTF-8 without NUL, \
-otherwise as standard base64."
+Symlink and path escapes are rejected. Text files return JSON text with fields sandbox_id, path, \
+size_bytes, encoding='text', and content. Binary files return a metadata JSON text block \
+(sandbox_id, path, size_bytes, encoding='base64', mime_type, resource_uri) plus an MCP embedded \
+resource blob (type 'resource') carrying the file bytes as base64 so clients that materialize \
+embedded resources can save it directly as an attachment."
                 ),
                 download_schema,
             )
@@ -340,6 +345,66 @@ fn success_result(value: &Value) -> CallToolResponse {
     CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into()
 }
 
+/// MIME type inferred from a validated download path's extension. Unknown
+/// extensions use `application/octet-stream`.
+fn mime_for_path(path: &str) -> &'static str {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Render a download result: text files keep the JSON text contract; binary
+/// files return a metadata JSON text block plus an MCP embedded resource blob
+/// so clients that materialize embedded resources can save the file as an
+/// attachment without base64 entering the model context.
+fn download_response(output: DownloadOutput) -> CallToolResponse {
+    if output.encoding == TransferEncoding::Base64.as_str() {
+        let mime_type = mime_for_path(&output.path);
+        let resource_uri = format!("sandbox://{}/{}", output.sandbox_id, output.path);
+        let metadata = json!({
+            "sandbox_id": output.sandbox_id,
+            "path": output.path,
+            "size_bytes": output.size_bytes,
+            "encoding": output.encoding,
+            "mime_type": mime_type,
+            "resource_uri": resource_uri,
+        });
+        let resource =
+            ResourceContents::blob(output.content, &resource_uri).with_mime_type(mime_type);
+        return CallToolResult::success(vec![
+            ContentBlock::text(metadata.to_string()),
+            ContentBlock::resource(resource),
+        ])
+        .into();
+    }
+    match serde_json::to_value(output) {
+        Ok(value) => success_result(&value),
+        Err(error) => error_result(&ToolFailure {
+            code: "INTERNAL_ERROR",
+            message: format!("failed to encode tool result: {error}"),
+        }),
+    }
+}
+
 fn error_result(failure: &ToolFailure) -> CallToolResponse {
     let payload = json!({
         "error": {
@@ -392,9 +457,23 @@ impl ServerHandler for McpHandler {
         let args = request
             .arguments
             .map_or_else(|| Value::Object(serde_json::Map::new()), Value::Object);
-        let response = match self.dispatch(name, args).await {
-            Ok(value) => success_result(&value),
-            Err(failure) => error_result(&failure),
+        let response = if name == TOOL_DOWNLOAD {
+            match parse_args::<DownloadArgs>(args) {
+                Ok(args) => match self
+                    .manager
+                    .download(args.sandbox_id.as_deref(), &args.path)
+                    .await
+                {
+                    Ok(output) => download_response(output),
+                    Err(error) => error_result(&ToolFailure::from(error)),
+                },
+                Err(failure) => error_result(&failure),
+            }
+        } else {
+            match self.dispatch(name, args).await {
+                Ok(value) => success_result(&value),
+                Err(failure) => error_result(&failure),
+            }
         };
         Ok(response)
     }
@@ -611,5 +690,65 @@ mod tests {
         let payload: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(payload["error"]["code"], "INVALID_PATH");
         assert_eq!(payload["error"]["message"], "bad path");
+    }
+
+    #[test]
+    fn download_text_keeps_json_text_contract() {
+        let response = download_response(DownloadOutput {
+            sandbox_id: "sbx-1".into(),
+            path: "notes/readme.txt".into(),
+            size_bytes: 5,
+            encoding: "text".into(),
+            content: "hello".into(),
+        });
+        let CallToolResponse::Complete(result) = response else {
+            panic!("expected complete result");
+        };
+        assert_eq!(result.content.len(), 1);
+        let payload: Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(payload["encoding"], "text");
+        assert_eq!(payload["content"], "hello");
+    }
+
+    #[test]
+    fn download_binary_returns_metadata_text_and_embedded_resource_blob() {
+        let response = download_response(DownloadOutput {
+            sandbox_id: "sbx-1".into(),
+            path: "clips/demo.mp4".into(),
+            size_bytes: 12,
+            encoding: "base64".into(),
+            content: "aGVsbG8gd29ybGQh".into(),
+        });
+        let CallToolResponse::Complete(result) = response else {
+            panic!("expected complete result");
+        };
+        assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(result.content.len(), 2);
+
+        let metadata: Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(metadata["sandbox_id"], "sbx-1");
+        assert_eq!(metadata["path"], "clips/demo.mp4");
+        assert_eq!(metadata["size_bytes"], 12);
+        assert_eq!(metadata["encoding"], "base64");
+        assert_eq!(metadata["mime_type"], "video/mp4");
+        assert_eq!(metadata["resource_uri"], "sandbox://sbx-1/clips/demo.mp4");
+        assert!(metadata.get("content").is_none());
+
+        let resource = result.content[1].as_resource().unwrap();
+        match &resource.resource {
+            ResourceContents::BlobResourceContents {
+                uri,
+                mime_type,
+                blob,
+                ..
+            } => {
+                assert_eq!(uri, "sandbox://sbx-1/clips/demo.mp4");
+                assert_eq!(mime_type.as_deref(), Some("video/mp4"));
+                assert_eq!(blob, "aGVsbG8gd29ybGQh");
+            }
+            other => panic!("expected blob resource, got {other:?}"),
+        }
     }
 }
