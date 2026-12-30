@@ -1,0 +1,11 @@
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+# The gVisor extension must be installed on sandbox nodes (see docs/talos-gvisor.md).
+# Pods without runtimeClassName: gvisor are rejected by the admission policy, so
+# there is no silent fallback to runc.
+scheduling:
+  nodeSelector:
+    kubernetes.io/os: linux

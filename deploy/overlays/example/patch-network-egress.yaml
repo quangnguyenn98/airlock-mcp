@@ -1,0 +1,28 @@
+# Replace the documentation CIDR with your Kubernetes API server endpoint
+# (for example the control-plane node IP:6443 or the in-cluster service VIP).
+# The example uses RFC 5737 TEST-NET-3 and must be changed before applying.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-mcp
+  namespace: sandbox-mcp
+spec:
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.10/32
+      ports:
+        - protocol: TCP
+          port: 6443

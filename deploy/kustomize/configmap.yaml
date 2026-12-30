@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-mcp-config
+  namespace: sandbox-mcp
+  labels:
+    app.kubernetes.io/name: sandbox-mcp
+data:
+  SANDBOX_MCP_LISTEN: "0.0.0.0:8080"
+  SANDBOX_MCP_METRICS_LISTEN: "0.0.0.0:9090"
+  SANDBOX_MCP_BACKEND: "kubernetes"
+  SANDBOX_MCP_SANDBOX_NAMESPACE: "sandbox-workloads"
+  # Also read by the ValidatingAdmissionPolicy as the only image allowed in
+  # sandbox-workloads. Pin by digest in your overlay.
+  SANDBOX_MCP_SANDBOX_IMAGE: "ghcr.io/quangnguyenn98/sandbox-image:0.1.0"
+  SANDBOX_MCP_SANDBOX_IMAGE_PULL_POLICY: "IfNotPresent"
+  SANDBOX_MCP_SANDBOX_PRIORITY_CLASS: "sandbox-workloads-low"
+  SANDBOX_MCP_IDLE_TTL_SECS: "1800"
+  SANDBOX_MCP_MAX_LIFETIME_SECS: "14400"
+  SANDBOX_MCP_CLEANUP_INTERVAL_SECS: "30"
+  SANDBOX_MCP_EXEC_DEFAULT_TIMEOUT_SECS: "120"
+  SANDBOX_MCP_EXEC_MAX_TIMEOUT_SECS: "600"
+  SANDBOX_MCP_MAX_OUTPUT_BYTES: "262144"
+  SANDBOX_MCP_MAX_FILE_BYTES: "2097152"
+  SANDBOX_MCP_MAX_REQUEST_BYTES: "8388608"
+  SANDBOX_MCP_CREATE_TIMEOUT_SECS: "90"
+  SANDBOX_MCP_CPU_REQUEST: "100m"
+  SANDBOX_MCP_CPU_LIMIT: "2"
+  SANDBOX_MCP_MEMORY_REQUEST: "128Mi"
+  SANDBOX_MCP_MEMORY_LIMIT: "2Gi"
+  SANDBOX_MCP_WORKSPACE_SIZE_LIMIT: "4Gi"
+  SANDBOX_MCP_TMP_SIZE_LIMIT: "1Gi"
+  SANDBOX_MCP_EPHEMERAL_STORAGE_REQUEST: "6Gi"
+  SANDBOX_MCP_EPHEMERAL_STORAGE_LIMIT: "6Gi"
+  # Add extra Host headers here (comma-separated) if clients use a different
+  # service DNS name, for example "sandbox-mcp.monitoring.svc.cluster.local".
+  SANDBOX_MCP_ALLOWED_HOSTS: ""

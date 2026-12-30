@@ -1,0 +1,104 @@
+# NetworkPolicy for sandbox-mcp:
+#   ingress: only pods labeled sandbox-mcp.io/client=true (any namespace) on
+#            8080, plus the monitoring namespace on 9090
+#   egress:  DNS to kube-system CoreDNS, and the Kubernetes API only
+#
+# The API ipBlock below is a documentation placeholder (RFC 5737 TEST-NET-1).
+# Replace it with your Kubernetes API server endpoint/CIDR (or service VIP) in
+# an overlay before applying. See ../overlays/example/patch-network-egress.yaml.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-mcp
+  namespace: sandbox-mcp
+  labels:
+    app.kubernetes.io/name: sandbox-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sandbox-mcp
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              sandbox-mcp.io/client: "true"
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            # PLACEHOLDER: replace with your Kubernetes API server endpoint/CIDR.
+            cidr: 192.0.2.0/24
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+---
+# NetworkPolicy for sandbox pods:
+#   ingress: none (nothing can connect into a sandbox)
+#   egress:  DNS to CoreDNS plus public internet, excluding cluster-private,
+#            CGNAT, and cloud metadata ranges.
+#
+# IPv4 only in the base. On dual-stack clusters, add an IPv6 rule for ::/0 with
+# except ["fc00::/7", "fe80::/10", "fd00:ec2::254/128"] in your overlay.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-workloads
+  namespace: sandbox-workloads
+  labels:
+    app.kubernetes.io/name: sandbox-mcp-sandbox
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sandbox-mcp-sandbox
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              # Cloud metadata / link-local
+              - 169.254.0.0/16
+              # Private ranges (also covers cluster pod/service networks in most installs)
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              # Carrier-grade NAT / shared address space
+              - 100.64.0.0/10

@@ -1,0 +1,20 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: sandbox-mcp
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: sandbox-mcp
+    # Add the label your Prometheus Operator uses to select ServiceMonitors
+    # (for example `release: <your-prometheus-release>`).
+spec:
+  namespaceSelector:
+    matchNames: ["sandbox-mcp"]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sandbox-mcp
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s

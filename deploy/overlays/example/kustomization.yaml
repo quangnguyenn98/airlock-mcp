@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Example overlay showing the values every real deployment must set:
+#   1. Replace the Kubernetes API egress CIDR placeholder.
+#   2. Pin the sandbox image by digest in sandbox-mcp-config (this also updates
+#      the image allowed by the ValidatingAdmissionPolicy).
+#   3. Create the bearer-token Secret out of band before applying:
+#        kubectl -n sandbox-mcp create secret generic sandbox-mcp-token \
+#          --from-literal=token="$(openssl rand -hex 32)"
+#   4. Add labels/namespace selectors matching your MCP client and Prometheus
+#      (see README.md in this directory and deploy/kustomize/README.md).
+resources:
+  - ../../kustomize
+
+images:
+  - name: ghcr.io/quangnguyenn98/sandbox-mcp
+    newName: ghcr.io/quangnguyenn98/sandbox-mcp
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+patches:
+  - path: patch-network-egress.yaml
+  - path: patch-sandbox-image.yaml
