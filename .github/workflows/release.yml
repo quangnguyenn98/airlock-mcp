@@ -181,7 +181,7 @@ jobs:
         run: |
           cd /tmp/digests
           ls -la
-          IMAGE_REFS=$(printf "%s@sha256:%s " "$IMAGE" *)
+          IMAGE_REFS=$(printf "$IMAGE@sha256:%s " *)
           mapfile -t TAGS < <(jq -r '.tags[]' <<< "$META_JSON")
           TAG_ARGS=()
           for tag in "${TAGS[@]}"; do
