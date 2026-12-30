@@ -7,11 +7,11 @@
 # - The entrypoint is `sleep infinity`; commands are executed via `kubectl`
 #   style `pods/exec`, not a long-lived daemon.
 
-# Node.js 22 LTS binaries (official Node image) are copied into the Python
+# Node.js 26 binaries (official Node image) are copied into the Python
 # image so both runtimes are pinned while sharing one Debian bookworm base.
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS node
 
-# Python 3.12 + pip + venv on Debian bookworm slim.
+# Python 3.15 + pip + venv on Debian bookworm slim.
 FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017
 
 LABEL org.opencontainers.image.title="sandbox-image" \

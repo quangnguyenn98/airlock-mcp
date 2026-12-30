@@ -20,7 +20,7 @@ and pull requests are welcome.
 ## Development setup
 
 1. Install Rust via [rustup](https://rustup.rs/). The pinned toolchain is in
-   `rust-toolchain.toml` (Rust 1.99.1 with rustfmt and clippy).
+   `rust-toolchain.toml` (Rust 1.100.1 with rustfmt and clippy).
 2. Install `kustomize` (v5+), `yamllint`, and optionally Docker with buildx for
    image builds.
 

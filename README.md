@@ -71,7 +71,7 @@ with the stricter pod contract enforced by the admission policy.
   `runsc` runtime available on schedulable nodes. See
   [docs/talos-gvisor.md](docs/talos-gvisor.md) for a Talos Image Factory recipe.
 - `kustomize` (v5+) and `kubectl`.
-- Rust 1.99.1 (pinned in `rust-toolchain.toml`) for local development.
+- Rust 1.100.1 (pinned in `rust-toolchain.toml`) for local development.
 
 ### 2. Run locally (fake backend, no cluster)
 
