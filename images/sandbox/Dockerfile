@@ -11,6 +11,11 @@
 # image so both runtimes are pinned while sharing one Debian bookworm base.
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS node
 
+# Deno binary-only image. Installed because yt-dlp's YouTube extractor (EJS)
+# requires a JavaScript runtime and enables Deno by default; Node is present
+# but yt-dlp will not use it without an explicit --js-runtimes flag.
+FROM denoland/deno:bin-2.9.10@sha256:dcadea25f8b10026c9242f00d966e51563ef3adaee5d25cc9d2ae416835980c6 AS deno
+
 # Python 3.15 + pip + venv on Debian bookworm slim.
 FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017
 
@@ -21,6 +26,7 @@ LABEL org.opencontainers.image.title="sandbox-image" \
 
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=deno /deno /usr/local/bin/deno
 RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && ln -sf ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
@@ -49,6 +55,7 @@ RUN apt-get update \
     && rm -rf /tmp/venv-check \
     && node --version \
     && npm --version \
+    && deno --version \
     && git --version \
     && rg --version \
     && jq --version
