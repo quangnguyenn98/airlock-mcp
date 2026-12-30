@@ -1,12 +1,12 @@
 # Trivy ignore list.
 #
 # npm 12.x (bundled with the node:26 base image) still depends on tar ^7.5.22,
-# while the listed CVEs are only fixed in tar 8.x (npm has not yet shipped a
-# tar 8 upgrade). These affect the copy of tar bundled inside
-# /usr/local/lib/node_modules/npm/node_modules/tar; the sandbox image is
-# itself an untrusted-code boundary and the container has no host mounts,
-# credentials, or private network access. Remove this ignore once a newer
-# npm/node base ships tar >= 8.0.2 and the image is rebuilt.
+# while the listed node-tar CVEs are only fixed in tar 8.x. npm 12.x has not
+# shipped a tar 8 upgrade, and forcing tar 8 breaks `npm install` (tested).
+# These affect only the copy of tar bundled inside
+# /usr/local/lib/node_modules/npm/node_modules/tar; the sandbox image is itself
+# an untrusted-code boundary and has no host mounts, credentials, or private
+# network access. Remove these once a newer npm/node base ships tar >= 8.0.2.
 CVE-2026-140118
 CVE-2026-140119
 CVE-2026-140229
@@ -29,3 +29,11 @@ CVE-2026-140249
 CVE-2026-140250
 CVE-2026-140251
 CVE-2026-140252
+#
+# CVE-2025-47273 (setuptools PackageIndex path traversal): the installed
+# setuptools is upgraded to the latest stable 84.2.1, but pip 26.3 vendors
+# setuptools 70.3.0 metadata under pip/_vendor/ (bom.cdx.json / vendor.txt),
+# which Trivy reports as a generic "Python" target. pip 26.3 is the latest
+# stable pip, and its vendored PackageIndex code is not used as a package
+# index server in this image. Revisit when pip updates its vendored setuptools.
+CVE-2025-47273
