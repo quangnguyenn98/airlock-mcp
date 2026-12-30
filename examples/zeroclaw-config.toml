@@ -1,0 +1,42 @@
+# Example ZeroClaw MCP client configuration for sandbox-mcp.
+# Placeholders only: replace the URL, token wiring, agent name, and bundle
+# grants to match your deployment. ZeroClaw is not affiliated with sandbox-mcp.
+#
+# The token must match the Secret mounted into sandbox-mcp (key "token" in the
+# sandbox-mcp namespace). Do not commit a real token. Use your secret
+# templating mechanism in place of the placeholder below.
+
+[[mcp.servers]]
+name = "sandbox_personal"
+transport = "http"
+url = "http://sandbox-mcp:8080/mcp"
+# ZeroClaw caps tool_timeout_secs at 600. Keep exec commands below ~590s, or
+# lower SANDBOX_MCP_EXEC_MAX_TIMEOUT_SECS so the server replies before the
+# client timeout.
+tool_timeout_secs = 600
+# 4 MiB is enough for a 2 MiB file returned as base64 (~2.8 MiB encoded).
+max_response_bytes = 4194304
+
+[mcp.servers.headers]
+# Replace with your secret injection/templating; headers are treated as secret.
+Authorization = "Bearer <SANDBOX_MCP_TOKEN_PLACEHOLDER>"
+
+[mcp_bundles.personal_sandbox]
+servers = ["sandbox_personal"]
+
+[agents.default]
+# Merge with your existing bundle list; add "personal_sandbox".
+mcp_bundles = ["personal_sandbox"]
+
+# Optional: auto-approve sandbox tools under your risk profile. Tool names are
+# <server_name>__<tool_name>. Adjust to your policy; sandbox_exec allows
+# arbitrary commands inside the sandbox by design.
+[risk_profiles.default]
+auto_approve = [
+  "sandbox_personal__sandbox_create",
+  "sandbox_personal__sandbox_exec",
+  "sandbox_personal__sandbox_upload",
+  "sandbox_personal__sandbox_download",
+  "sandbox_personal__sandbox_status",
+  "sandbox_personal__sandbox_destroy",
+]

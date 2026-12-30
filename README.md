@@ -10,24 +10,222 @@ enforces lifecycle, resource, network, and file-transfer limits. Sandbox Pods
 never mount the caller's workspace or credentials; files move only through
 explicit bounded upload/download tools.
 
+It is a standalone open-source project (Apache-2.0). It is tested with
+[ZeroClaw](https://github.com/zeroclaw) but is not affiliated with or endorsed
+by any agent framework; any MCP Streamable HTTP client with bearer auth works.
+
 ## Status
 
-Early development. APIs, manifests, and limits may change before v0.1.0.
+Early development (`v0.1.0`). APIs, manifests, and limits may still change.
 
 ## Design at a glance
 
 - **Backend-agnostic core**: a `SandboxBackend` trait with a Kubernetes gVisor
-  backend in v1. Additional backends (for example an off-host microVM daemon)
-  can be added without changing the MCP tool contract.
-- **Ephemeral by default**: per-task sandboxes with idle TTL and hard maximum
-  lifetime, plus explicit `sandbox_destroy`.
-- **No implicit trust**: no ServiceAccount token, no PVC, no host mounts, no
-  privileged mode, no access to private networks or cloud metadata.
-- **Explicit data boundary**: sandbox starts empty; text/base64 files move only
-  through size-limited `sandbox_upload` and `sandbox_download`.
-- **Fail closed**: an admission policy requires `runtimeClassName: gvisor`;
-  plain `runc` is never accepted as a fallback.
-- **Observability**: structured JSON logs and Prometheus metrics.
+  backend in v1 and an in-memory fake backend for tests. Additional backends
+  (for example an off-host microVM daemon) can be added without changing the
+  MCP tool contract. See [docs/backends.md](docs/backends.md).
+- **Ephemeral by default**: one active sandbox slot per server instance, idle
+  TTL (default 30 min), hard maximum lifetime (default 4 h), explicit
+  `sandbox_destroy`, and background/orphan cleanup.
+- **No implicit trust**: sandbox Pods have no ServiceAccount token, no PVC, no
+  host mounts, no privileged mode, no access to private networks or cloud
+  metadata, and run with seccomp `RuntimeDefault` and dropped capabilities.
+- **Explicit data boundary**: the sandbox starts empty; text/base64 files move
+  only through size-limited `sandbox_upload` and `sandbox_download`.
+- **Fail closed**: a ValidatingAdmissionPolicy rejects any Pod in the sandbox
+  namespace without `runtimeClassName: gvisor`. Plain `runc` is never accepted
+  as a fallback.
+- **Observability**: structured JSON audit logs and Prometheus metrics.
+- **Rust stack**: `tokio`, `axum`, official `rmcp` MCP SDK, `kube`
+  (`Api::exec`/`AttachParams`), `k8s-openapi`, `rustls` only.
+
+## Architecture
+
+```text
+MCP client (for example an agent runtime)
+  │  MCP Streamable HTTP: POST /mcp + Authorization: Bearer <token>
+  ▼
+sandbox-mcp Pod (namespace: sandbox-mcp, non-root, read-only rootfs)
+  │  Kubernetes API, scoped Role in sandbox-workloads only:
+  │  pods get/list/watch/create/delete, pods/exec create/get, pods/log get
+  ▼
+sandbox Pod (namespace: sandbox-workloads)
+  - runtimeClassName: gvisor, restartPolicy: Never
+  - root inside gVisor, writable ephemeral rootfs (apt/pip/npm work)
+  - /workspace emptyDir 4Gi, /tmp emptyDir 1Gi, 2 CPU / 2Gi RAM limits
+  - no ServiceAccount token, no PVC/hostPath/Secret, no privileged mode
+  - NetworkPolicy: no ingress; DNS + public internet only
+```
+
+Requests to `/mcp` require a bearer token (constant-time comparison). The
+control namespace is labeled Pod Security `restricted`; the sandbox namespace
+is `baseline` because sandboxes intentionally run as root *inside* gVisor,
+with the stricter pod contract enforced by the admission policy.
+
+## Quick start
+
+### 1. Prerequisites
+
+- Kubernetes 1.32+ (for `ValidatingAdmissionPolicy` v1 with `paramRef`
+  `parameterNotFoundAction`) with the gVisor
+  `runsc` runtime available on schedulable nodes. See
+  [docs/talos-gvisor.md](docs/talos-gvisor.md) for a Talos Image Factory recipe.
+- `kustomize` (v5+) and `kubectl`.
+- Rust 1.99.1 (pinned in `rust-toolchain.toml`) for local development.
+
+### 2. Run locally (fake backend, no cluster)
+
+```sh
+export SANDBOX_MCP_TOKEN="$(openssl rand -hex 32)"
+cargo run -- --backend fake --listen 127.0.0.1:8080 --metrics-listen 127.0.0.1:9090
+```
+
+The fake backend has no isolation and is only for local development and tests.
+Health check:
+
+```sh
+curl -s http://127.0.0.1:8080/readyz
+```
+
+### 3. Deploy to Kubernetes
+
+```sh
+kubectl apply -f deploy/kustomize/namespaces.yaml
+
+kubectl -n sandbox-mcp create secret generic sandbox-mcp-token \
+  --from-literal=token="$(openssl rand -hex 32)"
+```
+
+Copy `deploy/overlays/example`, replace the placeholder Kubernetes API CIDR
+and image digests (see [deploy/kustomize/README.md](deploy/kustomize/README.md)),
+label your MCP client Pods with `sandbox-mcp.io/client: "true"`, then:
+
+```sh
+kustomize build deploy/overlays/example | kubectl apply -f -
+```
+
+Verify:
+
+```sh
+kubectl -n sandbox-mcp rollout status deploy/sandbox-mcp
+kubectl -n sandbox-mcp port-forward svc/sandbox-mcp 8080:8080
+curl -s http://127.0.0.1:8080/healthz
+```
+
+### 4. Configure an MCP client
+
+Point the client at `http://sandbox-mcp.sandbox-mcp.svc.cluster.local:8080/mcp`
+(or `http://sandbox-mcp:8080/mcp` from the same namespace) and send
+`Authorization: Bearer <token>`. The server implements MCP Streamable HTTP with
+session support and accepts both SSE (`text/event-stream`) and plain JSON
+responses; it negotiates protocol versions down to `2024-11-05`.
+
+A generic ZeroClaw example with placeholders is in
+[docs/zeroclaw.md](docs/zeroclaw.md) and
+[examples/zeroclaw-config.toml](examples/zeroclaw-config.toml).
+
+## Configuration reference
+
+All flags have `SANDBOX_MCP_*` environment variable equivalents (shown in the
+table). Secrets are never passed as flags.
+
+| Flag | Env var | Default | Notes |
+|---|---|---|---|
+| `--listen` | `SANDBOX_MCP_LISTEN` | `0.0.0.0:8080` | MCP + `/healthz` + `/readyz` |
+| `--metrics-listen` | `SANDBOX_MCP_METRICS_LISTEN` | `0.0.0.0:9090` | Prometheus `/metrics` listener |
+| `--backend` | `SANDBOX_MCP_BACKEND` | `kubernetes` | `kubernetes` or `fake` (no isolation) |
+| `--token-env` | `SANDBOX_MCP_TOKEN_ENV` | `SANDBOX_MCP_TOKEN` | Name of env var holding the bearer token |
+| `--token-file` | `SANDBOX_MCP_TOKEN_FILE` | unset | File holding the token; mutually exclusive with the env var |
+| `--sandbox-namespace` | `SANDBOX_MCP_SANDBOX_NAMESPACE` | `sandbox-workloads` | Namespace for sandbox Pods |
+| `--sandbox-image` | `SANDBOX_MCP_SANDBOX_IMAGE` | `ghcr.io/quangnguyenn98/sandbox-image:0.1.0` | Pin by digest in production |
+| `--sandbox-image-pull-policy` | `SANDBOX_MCP_SANDBOX_IMAGE_PULL_POLICY` | `IfNotPresent` | `Always`, `IfNotPresent`, or `Never` |
+| `--sandbox-priority-class` | `SANDBOX_MCP_SANDBOX_PRIORITY_CLASS` | `sandbox-workloads-low` | Applied to sandbox Pods |
+| `--allowed-hosts` | `SANDBOX_MCP_ALLOWED_HOSTS` | empty | Extra comma-separated `Host` headers accepted on `/mcp`; service DNS names are allowed by default |
+| `--idle-ttl-secs` | `SANDBOX_MCP_IDLE_TTL_SECS` | `1800` | Idle destroy (30 min) |
+| `--max-lifetime-secs` | `SANDBOX_MCP_MAX_LIFETIME_SECS` | `14400` | Hard max (4 h); also sets `activeDeadlineSeconds`; ceiling 14400 |
+| `--cleanup-interval-secs` | `SANDBOX_MCP_CLEANUP_INTERVAL_SECS` | `30` | Background cleanup period |
+| `--exec-default-timeout-secs` | `SANDBOX_MCP_EXEC_DEFAULT_TIMEOUT_SECS` | `120` | Default `sandbox_exec` timeout |
+| `--exec-max-timeout-secs` | `SANDBOX_MCP_EXEC_MAX_TIMEOUT_SECS` | `600` | Max accepted timeout; ceiling 600 |
+| `--max-output-bytes` | `SANDBOX_MCP_MAX_OUTPUT_BYTES` | `262144` | Combined stdout+stderr cap (256 KiB) |
+| `--max-file-bytes` | `SANDBOX_MCP_MAX_FILE_BYTES` | `2097152` | Upload/download cap (2 MiB) |
+| `--max-request-bytes` | `SANDBOX_MCP_MAX_REQUEST_BYTES` | `8388608` | MCP HTTP request body cap (fits base64 upload) |
+| `--create-timeout-secs` | `SANDBOX_MCP_CREATE_TIMEOUT_SECS` | `90` | Wait for sandbox Pod readiness |
+| `--cpu-request` / `--cpu-limit` | `SANDBOX_MCP_CPU_REQUEST` / `SANDBOX_MCP_CPU_LIMIT` | `100m` / `2` | Sandbox container resources |
+| `--memory-request` / `--memory-limit` | `SANDBOX_MCP_MEMORY_REQUEST` / `SANDBOX_MCP_MEMORY_LIMIT` | `128Mi` / `2Gi` | Sandbox container resources |
+| `--workspace-size-limit` | `SANDBOX_MCP_WORKSPACE_SIZE_LIMIT` | `4Gi` | `/workspace` emptyDir |
+| `--tmp-size-limit` | `SANDBOX_MCP_TMP_SIZE_LIMIT` | `1Gi` | `/tmp` emptyDir |
+| `--ephemeral-storage-request` / `--ephemeral-storage-limit` | `SANDBOX_MCP_EPHEMERAL_STORAGE_REQUEST` / `SANDBOX_MCP_EPHEMERAL_STORAGE_LIMIT` | `6Gi` / `6Gi` | Covers rootfs + emptyDir volumes |
+
+The token must be at least 16 ASCII characters without whitespace; 32 random
+bytes are recommended. Token values are never logged. The server fails closed
+at startup if the token is missing, invalid, or ambiguous (both env and file).
+
+HTTP endpoints:
+
+- `POST /mcp` (also `GET`/`DELETE` for MCP stream/session management): bearer
+  auth required; Streamable HTTP transport.
+- `GET /healthz`: liveness, no auth, returns `200 {"status":"ok"}`.
+- `GET /readyz`: readiness, no auth, returns `503` while shutting down.
+- `GET /metrics` on the metrics listener: Prometheus text format.
+
+## MCP tool contract
+
+Sandbox Pods have a single active slot per server instance. All tools accept an
+optional `sandbox_id`; when provided it must match the active sandbox id.
+Passing no `sandbox_id` operates on the active sandbox. Tool-level failures are
+returned as MCP `isError: true` results whose text is JSON:
+`{"error":{"code":"...","message":"..."}}`.
+
+| Tool | Arguments | Behavior |
+|---|---|---|
+| `sandbox_create` | `label?` (string) | Creates a sandbox if none is active, or returns the active one (`created: false`). Returns `sandbox_id`, `label`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`. |
+| `sandbox_exec` | `sandbox_id?`, `command`, `cwd?`, `timeout?` | Runs `bash -lc <command>` in a fresh shell (filesystem persists). `cwd` defaults to `/workspace` and must stay under `/workspace`. Output is capped at 256 KiB combined (stdout+stderr) with a truncation marker. Default timeout 120 s, max 600 s; timed-out commands are killed. Returns `sandbox_id`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, `truncated`, `stdout_bytes`, `stderr_bytes`. |
+| `sandbox_upload` | `sandbox_id?`, `path`, `content`, `encoding?` | Writes a file under `/workspace`. `path` is relative to `/workspace`; absolute paths, `.`/`..`, empty components, symlink escapes, and non-regular targets are rejected. `encoding` is `text` (default) or `base64`. Max 2 MiB per file; parent directories are created safely. Returns `sandbox_id`, `path`, `size_bytes`, `encoding`. |
+| `sandbox_download` | `sandbox_id?`, `path` | Reads a file under `/workspace` (same path and 2 MiB limits/symlink rejection). Returns text when valid UTF-8 without NUL, otherwise base64: `sandbox_id`, `path`, `size_bytes`, `encoding`, `content`. |
+| `sandbox_status` | `sandbox_id?` | Reports `exists`, pod `phase`, `label`, `created_at`, `idle_seconds`, idle/max expiry timestamps, `limits`, and `last_exec` (bounded command preview, exit code, duration, timeout, truncation, outcome). If the Pod disappeared, reports `exists: false` and clears the slot. |
+| `sandbox_destroy` | `sandbox_id?` | Deletes the sandbox Pod and all processes/files immediately. Idempotent: returns `existed: false, destroyed: false` when nothing matches. |
+
+Execution details:
+
+- Commands run as root inside the gVisor sandbox container, with `HOME=/workspace`,
+  `TMPDIR=/tmp`, `DEBIAN_FRONTEND=noninteractive`, and `LANG=C.UTF-8`.
+- Upload/download run a small Python helper inside the sandbox that walks
+  components from `/workspace` using `O_NOFOLLOW` + directory file descriptors,
+  so symlinks created by sandbox code cannot escape the workspace.
+- Idle TTL resets on tool activity; in-flight operations prevent idle expiry but
+  never extend the hard maximum lifetime. A background loop destroys expired
+  sandboxes and deletes orphaned labeled Pods left from a previous process.
+- `sandbox_destroy` and shutdown do not wait for long-running exec calls; the
+  Pod is deleted and the exec stream is cancelled.
+
+Limits at a glance: 1 active sandbox; 2 CPU / 2 GiB RAM; 4 GiB `/workspace`,
+1 GiB `/tmp`, ~6 GiB ephemeral-storage; exec 120 s default / 600 s max; output
+256 KiB; files 2 MiB; idle TTL 30 min; max lifetime 4 h.
+
+## Observability
+
+Structured JSON logs go to stdout. Events include `sandbox_created`,
+`sandbox_existing`, `sandbox_destroyed`, `sandbox_destroy_failed`,
+`sandbox_exec`, `sandbox_exec_error`, `sandbox_upload`, `sandbox_download`,
+`sandbox_expired`, `sandbox_orphans_cleaned`, `auth_failed`. Exec logs record a
+bounded single-line command preview, exit code, duration, timeout/truncation
+flags, and output byte counts — never full command output or file contents.
+Upload/download logs record path, size, and encoding. Token values are never
+logged.
+
+Prometheus metrics (on the metrics listener):
+
+| Metric | Type | Labels |
+|---|---|---|
+| `sandbox_mcp_sandbox_create_total` | counter | `outcome` (`created`, `existing`, `failed`) |
+| `sandbox_mcp_sandbox_destroy_total` | counter | `outcome` (`destroyed`, `absent`, `failed`) |
+| `sandbox_mcp_active_sandboxes` | gauge | — |
+| `sandbox_mcp_exec_total` | counter | `outcome` (`success`, `timeout`, `error`) |
+| `sandbox_mcp_exec_duration_seconds` | histogram | — |
+| `sandbox_mcp_cleanup_failures_total` | counter | `kind` (`idle_ttl`, `max_lifetime`, `destroy`, `orphan`, `shutdown`) |
+| `sandbox_mcp_file_transfer_total` | counter | `direction`, `outcome` |
+| `sandbox_mcp_file_transfer_bytes_total` | counter | `direction` |
+| `sandbox_mcp_build_info` | gauge | — |
 
 ## Security caveats
 
@@ -35,22 +233,69 @@ gVisor provides strong syscall isolation but is **not** a full virtual-machine
 boundary. Sandboxes intentionally run as root inside gVisor with a writable
 ephemeral rootfs so package installation works. This project is designed for a
 single-operator or trusted-control-plane deployment; it is not a hardened
-multi-tenant sandbox service. See [docs/threat-model.md](docs/threat-model.md).
+multi-tenant sandbox service.
+
+- The admission policy fails closed if `runtimeClassName: gvisor` is missing;
+  do not weaken it or deploy the server with RBAC that allows creating Pods
+  outside the sandbox namespace.
+- Sandboxes have public internet egress by design (for package installs and
+  downloads). Keep the private/metadata CIDR exclusions in the NetworkPolicy
+  and verify your CNI enforces NetworkPolicy for gVisor Pods.
+- The bearer token is a shared secret between the client and `sandbox-mcp`;
+  rotate it by updating the Secret and restarting the Deployment. Anyone with
+  the token can run commands in the sandbox, so restrict client pods with the
+  NetworkPolicy label and keep the token in a Secret.
+- The server is a single-replica design with in-memory sandbox state. Do not
+  scale it to multiple replicas.
+- Do not place secrets in a sandbox; treat all code and files inside it as
+  untrusted.
+
+See [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md)
+for the full model and disclosure process.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+kustomize build deploy/kustomize > /tmp/sandbox-mcp.yaml
+kustomize build deploy/overlays/example > /tmp/sandbox-mcp-overlay.yaml
+yamllint -c .yamllint.yaml deploy .github
+```
+
+Unit tests use the fake backend and need no cluster. The integration test
+`tests/zeroclaw_http_compat.rs` drives the real HTTP server with a
+ZeroClaw-compatible client (initialize, SSE parsing, session header, tool
+calls). The embedded Python file-transfer helper is exercised against a temp
+directory when `python3` is available.
+
+Cluster smoke scripts live in `tests/smoke/` and are **not** run by `cargo
+test`; review and run them manually against a test cluster:
+
+- `tests/smoke/isolation-egress.sh` creates a temporary sandbox-shaped Pod and
+  checks that metadata, private ranges, the Kubernetes API, and ServiceAccount
+  tokens are unreachable.
+- `tests/smoke/mcp-flow.sh` exercises `/mcp` end-to-end with `curl` and
+  `jq` against a running server.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
 ## Repository layout
 
 ```text
-deploy/kustomize/       generic base manifests (namespace, RuntimeClass, RBAC,
+deploy/kustomize/       generic base manifests (Kustomize only for v1; namespaces, RuntimeClass, RBAC,
                         quota, LimitRange, admission policy, NetworkPolicies,
-                        Deployment, Service, ServiceMonitor)
-deploy/helm/            optional chart wrapper (if provided)
+                        Deployment, Service, optional ServiceMonitor)
+deploy/overlays/        example overlay with placeholders for digests/CIDRs
 images/sandbox/         pinned multi-language sandbox image
 images/sandbox-mcp/     multi-stage Rust build -> distroless image
-src/                    MCP server, tool handlers, backend trait + Kubernetes backend
+src/                    MCP server, tool handlers, manager, backend trait + Kubernetes/fake backends
 examples/               example MCP client configuration with placeholders
-docs/                   threat model, Talos/gVisor setup, backend notes, client setup
-tests/                  unit tests and isolation/egress smoke tests
-.github/workflows/      lint, test, audit, scan, build, sign, SBOM, publish
+docs/                   threat model, Talos/gVisor setup, backend notes, ZeroClaw setup
+tests/                  integration tests and cluster isolation/egress smoke scripts
+.github/workflows/      lint, test, audit, secret scan, build, sign, SBOM, publish
 ```
 
 ## License
