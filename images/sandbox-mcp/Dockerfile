@@ -16,8 +16,7 @@ COPY src ./src
 
 # The alpine rust image targets *-unknown-linux-musl natively, so the resulting
 # binary is statically linked for each build platform (amd64 / arm64).
-RUN cargo build --release --locked \
-    && strip target/release/sandbox-mcp
+RUN cargo build --release --locked
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 

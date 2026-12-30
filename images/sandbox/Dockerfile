@@ -27,6 +27,7 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        bash \
         build-essential \
         ca-certificates \
         curl \
@@ -34,6 +35,7 @@ RUN apt-get update \
         git \
         jq \
         less \
+        libstdc++6 \
         procps \
         ripgrep \
         unzip \
