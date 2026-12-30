@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -146,11 +146,14 @@ pub struct CreateOutput {
     pub sandbox_id: String,
     pub created: bool,
     pub label: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
     pub idle_ttl_seconds: u64,
     pub max_lifetime_seconds: u64,
-    pub idle_expires_at: DateTime<Utc>,
-    pub max_lifetime_expires_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub idle_expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub max_lifetime_expires_at: OffsetDateTime,
     pub limits: ResourceLimits,
 }
 
@@ -196,7 +199,8 @@ pub struct LastExecInfo {
     pub truncated: bool,
     pub duration_ms: u64,
     pub outcome: String,
-    pub finished_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
 }
 
 /// Result of `sandbox_status`.
@@ -207,12 +211,15 @@ pub struct StatusOutput {
     pub phase: Option<String>,
     pub message: Option<String>,
     pub label: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub created_at: Option<OffsetDateTime>,
     pub idle_seconds: Option<u64>,
     pub idle_ttl_seconds: u64,
-    pub idle_expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub idle_expires_at: Option<OffsetDateTime>,
     pub max_lifetime_seconds: u64,
-    pub max_lifetime_expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub max_lifetime_expires_at: Option<OffsetDateTime>,
     pub limits: ResourceLimits,
     pub last_exec: Option<LastExecInfo>,
 }
@@ -233,7 +240,7 @@ struct Activity {
 struct ActiveSandbox {
     id: String,
     label: Option<String>,
-    created_at_wall: DateTime<Utc>,
+    created_at_wall: OffsetDateTime,
     created_at: Instant,
     activity: StdMutex<Activity>,
     in_flight: AtomicUsize,
@@ -250,7 +257,7 @@ impl Drop for InFlightGuard<'_> {
 }
 
 impl ActiveSandbox {
-    fn new(id: String, label: Option<String>, created_at_wall: DateTime<Utc>) -> Self {
+    fn new(id: String, label: Option<String>, created_at_wall: OffsetDateTime) -> Self {
         let now = Instant::now();
         Self {
             id,
@@ -377,7 +384,7 @@ impl SandboxManager {
     }
 
     fn create_output(&self, active: &ActiveSandbox, created: bool) -> CreateOutput {
-        let now_wall = Utc::now();
+        let now_wall = OffsetDateTime::now_utc();
         let now = Instant::now();
         let idle_elapsed = now.saturating_duration_since(active.last_activity());
         let idle_remaining = self.config.idle_ttl.saturating_sub(idle_elapsed);
@@ -392,8 +399,8 @@ impl SandboxManager {
             created_at: active.created_at_wall,
             idle_ttl_seconds: self.config.idle_ttl.as_secs(),
             max_lifetime_seconds: self.config.max_lifetime.as_secs(),
-            idle_expires_at: now_wall + chrono_duration(idle_remaining),
-            max_lifetime_expires_at: now_wall + chrono_duration(max_remaining),
+            idle_expires_at: now_wall + time_duration(idle_remaining),
+            max_lifetime_expires_at: now_wall + time_duration(max_remaining),
             limits: self.config.limits.clone(),
         }
     }
@@ -685,7 +692,7 @@ impl SandboxManager {
                     truncated: output.truncated,
                     duration_ms: output.duration_ms,
                     outcome: outcome.to_owned(),
-                    finished_at: Utc::now(),
+                    finished_at: OffsetDateTime::now_utc(),
                 });
                 info!(
                     event = "sandbox_exec",
@@ -719,7 +726,7 @@ impl SandboxManager {
                         truncated: false,
                         duration_ms,
                         outcome: outcome.to_owned(),
-                        finished_at: Utc::now(),
+                        finished_at: OffsetDateTime::now_utc(),
                     });
                     warn!(
                         event = "sandbox_exec_error",
@@ -959,7 +966,7 @@ impl SandboxManager {
             .config
             .max_lifetime
             .saturating_sub(now.saturating_duration_since(active.created_at));
-        let now_wall = Utc::now();
+        let now_wall = OffsetDateTime::now_utc();
         Ok(StatusOutput {
             sandbox_id: Some(active.id.clone()),
             exists: true,
@@ -969,9 +976,9 @@ impl SandboxManager {
             created_at: Some(active.created_at_wall),
             idle_seconds: Some(idle_elapsed.as_secs()),
             idle_ttl_seconds: self.config.idle_ttl.as_secs(),
-            idle_expires_at: Some(now_wall + chrono_duration(idle_remaining)),
+            idle_expires_at: Some(now_wall + time_duration(idle_remaining)),
             max_lifetime_seconds: self.config.max_lifetime.as_secs(),
-            max_lifetime_expires_at: Some(now_wall + chrono_duration(max_remaining)),
+            max_lifetime_expires_at: Some(now_wall + time_duration(max_remaining)),
             limits: self.config.limits.clone(),
             last_exec: active.last_exec(),
         })
@@ -1170,8 +1177,8 @@ impl SandboxManager {
     }
 }
 
-fn chrono_duration(duration: Duration) -> chrono::Duration {
-    chrono::Duration::from_std(duration).unwrap_or_else(|_| chrono::Duration::zero())
+fn time_duration(duration: Duration) -> time::Duration {
+    time::Duration::try_from(duration).unwrap_or(time::Duration::ZERO)
 }
 
 fn map_backend_error(error: BackendError) -> ManagerError {
@@ -1819,6 +1826,49 @@ mod tests {
         let text = manager.metrics().encode().unwrap();
         assert!(text.contains("sandbox_mcp_active_sandboxes 0"));
         assert!(text.contains("sandbox_mcp_sandbox_destroy_total{outcome=\"destroyed\"} 1"));
+    }
+
+    #[test]
+    fn timestamps_serialize_as_rfc3339_strings() {
+        use time::format_description::well_known::Rfc3339;
+        let now = OffsetDateTime::now_utc();
+        let create = CreateOutput {
+            sandbox_id: "sbx-test".into(),
+            created: true,
+            label: None,
+            created_at: now,
+            idle_ttl_seconds: 1800,
+            max_lifetime_seconds: 14_400,
+            idle_expires_at: now + time::Duration::seconds(1800),
+            max_lifetime_expires_at: now + time::Duration::seconds(14_400),
+            limits: ResourceLimits::default(),
+        };
+        let value = serde_json::to_value(&create).unwrap();
+        let created_at = value["created_at"].as_str().expect("timestamp string");
+        assert!(created_at.contains('T'), "{created_at}");
+        assert!(created_at.ends_with('Z'), "{created_at}");
+        assert!(OffsetDateTime::parse(created_at, &Rfc3339).is_ok());
+        let idle = value["idle_expires_at"].as_str().expect("idle string");
+        assert!(OffsetDateTime::parse(idle, &Rfc3339).is_ok());
+
+        let missing = StatusOutput {
+            sandbox_id: None,
+            exists: false,
+            phase: None,
+            message: None,
+            label: None,
+            created_at: None,
+            idle_seconds: None,
+            idle_ttl_seconds: 1800,
+            idle_expires_at: None,
+            max_lifetime_seconds: 14_400,
+            max_lifetime_expires_at: None,
+            limits: ResourceLimits::default(),
+            last_exec: None,
+        };
+        let value = serde_json::to_value(&missing).unwrap();
+        assert!(value["created_at"].is_null());
+        assert!(value["idle_expires_at"].is_null());
     }
 
     #[test]

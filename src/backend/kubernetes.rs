@@ -486,7 +486,7 @@ impl SandboxBackend for KubernetesGvisorBackend {
         Ok(CreateResult {
             sandbox_id: request.sandbox_id,
             pod_name,
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
         })
     }
 

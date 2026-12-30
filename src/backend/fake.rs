@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use time::OffsetDateTime;
 
 use super::{
     BackendError, BackendStatus, CreateRequest, CreateResult, ExecRequest, ExecResult,
@@ -17,7 +17,7 @@ use crate::paths::validate_relative_path;
 
 #[derive(Debug)]
 struct FakeSandbox {
-    created_at: chrono::DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Default)]
@@ -123,7 +123,7 @@ impl SandboxBackend for FakeBackend {
         if state.sandboxes.contains_key(&request.sandbox_id) {
             return Err(BackendError::Invalid("sandbox already exists".into()));
         }
-        let created_at = Utc::now();
+        let created_at = OffsetDateTime::now_utc();
         state
             .sandboxes
             .insert(request.sandbox_id.clone(), FakeSandbox { created_at });

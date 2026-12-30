@@ -13,9 +13,9 @@ pub mod kubernetes;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use time::OffsetDateTime;
 
 /// Label key selecting all pods managed by this server.
 pub const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
@@ -96,7 +96,7 @@ pub struct CreateRequest {
 pub struct CreateResult {
     pub sandbox_id: String,
     pub pod_name: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 /// Backend-observed pod status.
@@ -104,7 +104,7 @@ pub struct CreateResult {
 pub struct BackendStatus {
     pub exists: bool,
     pub phase: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<OffsetDateTime>,
     pub message: Option<String>,
 }
 
