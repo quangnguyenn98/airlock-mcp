@@ -1,0 +1,31 @@
+# Trivy ignore list.
+#
+# npm 12.x (bundled with the node:26 base image) still depends on tar ^7.5.22,
+# while the listed CVEs are only fixed in tar 8.x (npm has not yet shipped a
+# tar 8 upgrade). These affect the copy of tar bundled inside
+# /usr/local/lib/node_modules/npm/node_modules/tar; the sandbox image is
+# itself an untrusted-code boundary and the container has no host mounts,
+# credentials, or private network access. Remove this ignore once a newer
+# npm/node base ships tar >= 8.0.2 and the image is rebuilt.
+CVE-2026-140118
+CVE-2026-140119
+CVE-2026-140229
+CVE-2026-140230
+CVE-2026-140231
+CVE-2026-140234
+CVE-2026-140235
+CVE-2026-140236
+CVE-2026-140238
+CVE-2026-140239
+CVE-2026-140240
+CVE-2026-140241
+CVE-2026-140242
+CVE-2026-140244
+CVE-2026-140245
+CVE-2026-140246
+CVE-2026-140247
+CVE-2026-140248
+CVE-2026-140249
+CVE-2026-140250
+CVE-2026-140251
+CVE-2026-140252

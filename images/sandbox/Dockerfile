@@ -43,6 +43,7 @@ RUN apt-get update \
         xz-utils \
         zip \
     && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --no-cache-dir --upgrade "setuptools==84.2.1" \
     && python3 -m pip --version \
     && python3 -m venv /tmp/venv-check \
     && rm -rf /tmp/venv-check \
