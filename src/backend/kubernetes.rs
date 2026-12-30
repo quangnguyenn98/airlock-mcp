@@ -1,0 +1,1285 @@
+//! Kubernetes gVisor backend.
+//!
+//! Creates one labeled, single-container Pod per sandbox in the configured
+//! namespace, waits for it to be running, and uses `Api::exec` /
+//! `AttachParams` for commands and bounded file transfers. Pod specs are built
+//! by [`build_sandbox_pod`] and are also constrained fail-closed by the
+//! `ValidatingAdmissionPolicy` in `deploy/kustomize`.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use k8s_openapi::api::core::v1::{
+    Capabilities, Container, EmptyDirVolumeSource, EnvVar, Pod, PodSecurityContext,
+    ResourceRequirements, SeccompProfile, SecurityContext, Volume, VolumeMount,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Status};
+use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
+use kube::{Api, Client};
+use tracing::{debug, warn};
+
+use super::{
+    ANNOTATION_USER_LABEL, BackendError, BackendStatus, CONTAINER_NAME, CreateRequest,
+    CreateResult, ExecRequest, ExecResult, LABEL_MANAGED_BY, LABEL_NAME, LABEL_SANDBOX_ID,
+    MANAGED_BY_VALUE, RUNTIME_CLASS, ResourceLimits, SANDBOX_CAPABILITIES, SANDBOX_NAME_VALUE,
+    SandboxBackend,
+};
+
+const SANDBOX_CONTAINER_NAME: &str = CONTAINER_NAME;
+const POD_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
+const EXEC_GRACE_SECONDS: u64 = 10;
+const HELPER_CAPTURE_LIMIT: usize = 4096;
+
+/// Shell wrapper for `sandbox_exec`.
+///
+/// `$1` is the absolute working directory, `$2` the command, `$3` the timeout
+/// in seconds. The wrapper enforces the workspace boundary again inside the
+/// sandbox (defense in depth against a stale manager check) and wraps the
+/// command in GNU `timeout` so processes are killed when the deadline passes.
+const EXEC_WRAPPER: &str = r#"set -u
+cwd="$1"
+cmd="$2"
+timeout_secs="$3"
+real="$(realpath -m -- "$cwd" 2>/dev/null)" || { echo "sandbox-mcp: invalid working directory" >&2; exit 125; }
+case "$real" in
+  /workspace|/workspace/*) ;;
+  *) echo "sandbox-mcp: working directory escapes /workspace" >&2; exit 126 ;;
+esac
+cd -- "$real" || { echo "sandbox-mcp: cannot enter working directory" >&2; exit 125; }
+exec timeout --kill-after=5s --signal=TERM "${timeout_secs}s" bash -lc "$cmd"
+"#;
+
+/// Python helper for upload/download. It walks path components from the
+/// workspace root with `O_NOFOLLOW` + `dir_fd` so symlinks and `..` cannot
+/// escape `/workspace`. Exit codes: 2 not found, 20 escape/symlink, 21 not a
+/// regular file, 22 invalid path, 27 too large.
+const FILE_HELPER_SCRIPT: &str = r#"
+import errno, os, stat, sys
+
+def fail(code, message):
+    sys.stderr.write(message + "\n")
+    sys.exit(code)
+
+mode = sys.argv[1]
+root = sys.argv[2]
+rel = sys.argv[3]
+limit = int(sys.argv[4])
+
+if not rel or rel.startswith("/") or "\0" in rel:
+    fail(22, "invalid path")
+parts = rel.split("/")
+if any(p in ("", ".", "..") for p in parts):
+    fail(22, "invalid path")
+
+root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+fd = root_fd
+try:
+    for comp in parts[:-1]:
+        try:
+            next_fd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            try:
+                os.mkdir(comp, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            try:
+                next_fd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    fail(20, "path escapes workspace")
+                raise
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                fail(20, "path escapes workspace")
+            raise
+        if fd != root_fd:
+            os.close(fd)
+        fd = next_fd
+    name = parts[-1]
+    if mode == "upload":
+        data = sys.stdin.buffer.read(limit + 1)
+        if len(data) > limit:
+            fail(27, "file too large")
+        try:
+            out_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                fail(20, "refusing to follow symlink")
+            if exc.errno in (errno.EISDIR, errno.ENOTDIR):
+                fail(21, "target is not a regular file")
+            raise
+        with os.fdopen(out_fd, "wb") as handle:
+            handle.write(data)
+    elif mode == "download":
+        try:
+            in_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError:
+            fail(2, "file not found")
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                fail(20, "refusing to follow symlink")
+            if exc.errno in (errno.EISDIR, errno.ENOTDIR):
+                fail(21, "target is not a regular file")
+            raise
+        st = os.fstat(in_fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(in_fd)
+            fail(21, "target is not a regular file")
+        if st.st_size > limit:
+            os.close(in_fd)
+            fail(27, "file too large")
+        with os.fdopen(in_fd, "rb") as handle:
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            fail(27, "file too large")
+        sys.stdout.buffer.write(data)
+    else:
+        fail(22, "invalid mode")
+finally:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+"#;
+
+/// Configuration for [`KubernetesGvisorBackend`].
+#[derive(Debug, Clone)]
+pub struct KubernetesConfig {
+    pub namespace: String,
+    pub image: String,
+    pub image_pull_policy: String,
+    pub priority_class: String,
+    pub limits: ResourceLimits,
+    pub create_timeout: Duration,
+}
+
+/// Inputs to [`build_sandbox_pod`].
+#[derive(Debug, Clone)]
+pub struct SandboxPodSpec {
+    pub sandbox_id: String,
+    pub namespace: String,
+    pub image: String,
+    pub image_pull_policy: String,
+    pub priority_class: String,
+    pub limits: ResourceLimits,
+    pub label: Option<String>,
+}
+
+/// Kubernetes backend that runs one gVisor Pod per sandbox.
+pub struct KubernetesGvisorBackend {
+    client: Client,
+    api: Api<Pod>,
+    config: KubernetesConfig,
+}
+
+impl KubernetesGvisorBackend {
+    /// Build a backend from the default Kubernetes client configuration
+    /// (in-cluster service account or kubeconfig).
+    pub async fn new(config: KubernetesConfig) -> Result<Self, BackendError> {
+        let client = Client::try_default()
+            .await
+            .map_err(|e| BackendError::Kubernetes(format!("client configuration: {e}")))?;
+        Ok(Self::from_client(client, config))
+    }
+
+    #[must_use]
+    pub fn from_client(client: Client, config: KubernetesConfig) -> Self {
+        let api = Api::<Pod>::namespaced(client.clone(), &config.namespace);
+        Self {
+            client,
+            api,
+            config,
+        }
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.config.namespace
+    }
+
+    fn pod_name(sandbox_id: &str) -> Result<String, BackendError> {
+        if sandbox_id.is_empty()
+            || sandbox_id.len() > 40
+            || !sandbox_id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Err(BackendError::Invalid("invalid sandbox id".into()));
+        }
+        Ok(format!("sandbox-{sandbox_id}"))
+    }
+
+    async fn ensure_running(&self, sandbox_id: &str) -> Result<String, BackendError> {
+        let name = Self::pod_name(sandbox_id)?;
+        let pod = self.api.get(&name).await.map_err(map_kube_error)?;
+        let phase = pod
+            .status
+            .as_ref()
+            .and_then(|status| status.phase.clone())
+            .unwrap_or_else(|| "Unknown".into());
+        if phase != "Running" {
+            return Err(BackendError::NotRunning(phase));
+        }
+        Ok(name)
+    }
+
+    async fn wait_until_running(&self, name: &str) -> Result<(), BackendError> {
+        let deadline = tokio::time::Instant::now() + self.config.create_timeout;
+        loop {
+            let last_state = match self.api.get(name).await {
+                Ok(pod) => {
+                    let phase = pod
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.phase.clone())
+                        .unwrap_or_else(|| "Unknown".into());
+                    if phase == "Running" && pod_container_ready(&pod) {
+                        return Ok(());
+                    }
+                    if phase == "Failed" || phase == "Succeeded" {
+                        let message = pod
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.message.clone())
+                            .unwrap_or_default();
+                        let _ = self.delete_pod(name).await;
+                        return Err(BackendError::Internal(format!(
+                            "sandbox pod exited before becoming ready (phase {phase}): {}",
+                            bounded_preview(&message, 200)
+                        )));
+                    }
+                    pod_waiting_state(&pod).unwrap_or_else(|| format!("phase {phase}"))
+                }
+                Err(kube::Error::Api(api_error)) if api_error.code == 404 => {
+                    "pod not found yet".to_owned()
+                }
+                Err(error) => {
+                    let mapped = map_kube_error(error);
+                    let _ = self.delete_pod(name).await;
+                    return Err(mapped);
+                }
+            };
+            if tokio::time::Instant::now() >= deadline {
+                let _ = self.delete_pod(name).await;
+                warn!(
+                    event = "sandbox_create_timeout",
+                    pod = %name,
+                    last_state = %last_state,
+                    "sandbox pod did not become ready before the create timeout"
+                );
+                return Err(BackendError::Timeout);
+            }
+            tokio::time::sleep(POD_READY_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn delete_pod(&self, name: &str) -> Result<bool, BackendError> {
+        match self
+            .api
+            .delete(name, &DeleteParams::default().grace_period(0))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(kube::Error::Api(api_error)) if api_error.code == 404 => Ok(false),
+            Err(error) => Err(map_kube_error(error)),
+        }
+    }
+
+    async fn run_attached(
+        &self,
+        pod_name: &str,
+        argv: Vec<String>,
+        stdin_data: Option<&[u8]>,
+        host_timeout: Duration,
+        capture_limit: usize,
+    ) -> Result<AttachedOutput, BackendError> {
+        let started = tokio::time::Instant::now();
+        let params = AttachParams::default()
+            .container(SANDBOX_CONTAINER_NAME)
+            .stdout(true)
+            .stderr(true)
+            .stdin(stdin_data.is_some())
+            .max_stdin_buf_size(64 * 1024)
+            .max_stdout_buf_size(64 * 1024)
+            .max_stderr_buf_size(64 * 1024);
+        let mut attached = self
+            .api
+            .exec(pod_name, argv, &params)
+            .await
+            .map_err(map_kube_error)?;
+
+        let stdout = attached
+            .stdout()
+            .ok_or_else(|| BackendError::Internal("exec stdout not attached".into()))?;
+        let stderr = attached
+            .stderr()
+            .ok_or_else(|| BackendError::Internal("exec stderr not attached".into()))?;
+        let stdout_task = tokio::spawn(read_capped(stdout, capture_limit));
+        let stderr_task = tokio::spawn(read_capped(stderr, capture_limit));
+
+        let stdin_task = match (attached.stdin(), stdin_data) {
+            (Some(mut writer), Some(data)) => {
+                let data = data.to_vec();
+                Some(tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt as _;
+                    writer.write_all(&data).await?;
+                    writer.shutdown().await
+                }))
+            }
+            (None, Some(_)) => {
+                return Err(BackendError::Internal(
+                    "exec stdin requested but not attached".into(),
+                ));
+            }
+            (_, None) => None,
+        };
+
+        let status_fut = attached
+            .take_status()
+            .ok_or_else(|| BackendError::Internal("exec status stream unavailable".into()))?;
+
+        let mut host_timed_out = false;
+        let status_result = tokio::select! {
+            status = status_fut => Some(status),
+            () = tokio::time::sleep(host_timeout) => {
+                host_timed_out = true;
+                None
+            }
+        };
+
+        // Dropping AttachedProcess aborts the background websocket task, which
+        // closes the remote stream and releases the reader tasks.
+        drop(attached);
+        if let Some(task) = stdin_task {
+            task.abort();
+        }
+
+        let (stdout, stdout_truncated) = collect_reader(stdout_task).await;
+        let (stderr, stderr_truncated) = collect_reader(stderr_task).await;
+        let duration = started.elapsed();
+
+        if host_timed_out {
+            return Ok(AttachedOutput {
+                exit_code: None,
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+                timed_out: true,
+                duration,
+            });
+        }
+
+        let exit_code = match status_result {
+            Some(Some(status)) => exit_code_from_status(&status),
+            Some(None) => {
+                return Err(BackendError::Internal(
+                    "exec stream closed before the exit status arrived".into(),
+                ));
+            }
+            None => None,
+        };
+
+        Ok(AttachedOutput {
+            exit_code,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            timed_out: false,
+            duration,
+        })
+    }
+
+    async fn run_file_helper(
+        &self,
+        sandbox_id: &str,
+        mode: &str,
+        path: &str,
+        limit: usize,
+        stdin_data: Option<&[u8]>,
+        capture_limit: usize,
+    ) -> Result<AttachedOutput, BackendError> {
+        let pod_name = self.ensure_running(sandbox_id).await?;
+        let argv = vec![
+            "python3".to_owned(),
+            "-I".to_owned(),
+            "-B".to_owned(),
+            "-c".to_owned(),
+            FILE_HELPER_SCRIPT.to_owned(),
+            mode.to_owned(),
+            "/workspace".to_owned(),
+            path.to_owned(),
+            limit.to_string(),
+        ];
+        self.run_attached(&pod_name, argv, stdin_data, HELPER_TIMEOUT, capture_limit)
+            .await
+    }
+}
+
+struct AttachedOutput {
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    timed_out: bool,
+    duration: Duration,
+}
+
+impl AttachedOutput {
+    fn into_exec_result(self) -> ExecResult {
+        ExecResult {
+            exit_code: self.exit_code,
+            stdout: self.stdout,
+            stderr: self.stderr,
+            stdout_truncated: self.stdout_truncated,
+            stderr_truncated: self.stderr_truncated,
+            timed_out: self.timed_out,
+            duration: self.duration,
+        }
+    }
+}
+
+#[async_trait]
+impl SandboxBackend for KubernetesGvisorBackend {
+    async fn create(&self, request: CreateRequest) -> Result<CreateResult, BackendError> {
+        if self.config.limits.active_deadline_seconds == 0
+            || self.config.limits.active_deadline_seconds > 14_400
+        {
+            return Err(BackendError::Invalid(
+                "active_deadline_seconds must be in 1..=14400".into(),
+            ));
+        }
+        let pod_name = Self::pod_name(&request.sandbox_id)?;
+        let pod = build_sandbox_pod(&SandboxPodSpec {
+            sandbox_id: request.sandbox_id.clone(),
+            namespace: self.config.namespace.clone(),
+            image: self.config.image.clone(),
+            image_pull_policy: self.config.image_pull_policy.clone(),
+            priority_class: self.config.priority_class.clone(),
+            limits: self.config.limits.clone(),
+            label: request.label,
+        });
+
+        if let Err(error) = self.api.create(&PostParams::default(), &pod).await {
+            // The API server did not create the Pod (for example a name
+            // collision or an admission denial), so do not delete anything.
+            return Err(map_kube_error(error));
+        }
+
+        if let Err(error) = self.wait_until_running(&pod_name).await {
+            let _ = self.delete_pod(&pod_name).await;
+            return Err(error);
+        }
+
+        debug!(event = "sandbox_pod_ready", sandbox_id = %request.sandbox_id, pod = %pod_name);
+        Ok(CreateResult {
+            sandbox_id: request.sandbox_id,
+            pod_name,
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+    }
+
+    async fn status(&self, sandbox_id: &str) -> Result<BackendStatus, BackendError> {
+        let name = Self::pod_name(sandbox_id)?;
+        match self.api.get(&name).await {
+            Ok(pod) => {
+                let phase = pod.status.as_ref().and_then(|s| s.phase.clone());
+                let message = pod
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.message.clone())
+                    .or_else(|| pod_waiting_state(&pod));
+                Ok(BackendStatus {
+                    exists: true,
+                    phase,
+                    created_at: None,
+                    message,
+                })
+            }
+            Err(kube::Error::Api(api_error)) if api_error.code == 404 => Ok(BackendStatus {
+                exists: false,
+                phase: None,
+                created_at: None,
+                message: None,
+            }),
+            Err(error) => Err(map_kube_error(error)),
+        }
+    }
+
+    async fn exec(
+        &self,
+        sandbox_id: &str,
+        request: ExecRequest,
+    ) -> Result<ExecResult, BackendError> {
+        let pod_name = self.ensure_running(sandbox_id).await?;
+        let argv = vec![
+            "bash".to_owned(),
+            "-lc".to_owned(),
+            EXEC_WRAPPER.to_owned(),
+            "sandbox-mcp".to_owned(),
+            request.cwd.clone(),
+            request.command.clone(),
+            request.timeout_secs.to_string(),
+        ];
+        let remote_timeout = Duration::from_secs(request.timeout_secs);
+        let host_timeout = remote_timeout + Duration::from_secs(EXEC_GRACE_SECONDS);
+        let output = self
+            .run_attached(
+                &pod_name,
+                argv,
+                None,
+                host_timeout,
+                request.capture_limit_bytes,
+            )
+            .await?;
+        let mut result = output.into_exec_result();
+        if matches!(result.exit_code, Some(124))
+            || (matches!(result.exit_code, Some(137)) && result.duration >= remote_timeout)
+        {
+            result.timed_out = true;
+        }
+        Ok(result)
+    }
+
+    async fn upload(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        data: &[u8],
+        max_bytes: usize,
+    ) -> Result<(), BackendError> {
+        if data.len() > max_bytes {
+            return Err(BackendError::FileTooLarge);
+        }
+        let output = self
+            .run_file_helper(
+                sandbox_id,
+                "upload",
+                path,
+                max_bytes,
+                Some(data),
+                HELPER_CAPTURE_LIMIT,
+            )
+            .await?;
+        if output.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        if output.exit_code == Some(0) {
+            return Ok(());
+        }
+        Err(map_helper_failure(&output))
+    }
+
+    async fn download(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, BackendError> {
+        let output = self
+            .run_file_helper(
+                sandbox_id,
+                "download",
+                path,
+                max_bytes,
+                None,
+                max_bytes.max(1024),
+            )
+            .await?;
+        if output.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        if output.exit_code == Some(0) {
+            if output.stdout_truncated || output.stdout.len() > max_bytes {
+                return Err(BackendError::FileTooLarge);
+            }
+            return Ok(output.stdout);
+        }
+        Err(map_helper_failure(&output))
+    }
+
+    async fn destroy(&self, sandbox_id: &str) -> Result<bool, BackendError> {
+        let name = Self::pod_name(sandbox_id)?;
+        self.delete_pod(&name).await
+    }
+
+    async fn cleanup_orphans(
+        &self,
+        active_sandbox_id: Option<&str>,
+    ) -> Result<Vec<String>, BackendError> {
+        let selector = format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}");
+        let pods = self
+            .api
+            .list(&ListParams::default().labels(&selector))
+            .await
+            .map_err(map_kube_error)?;
+        let mut deleted = Vec::new();
+        let mut failures = Vec::new();
+        for pod in pods.items {
+            let labels = pod.metadata.labels.as_ref();
+            let id = labels
+                .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
+                .cloned();
+            let Some(id) = id else { continue };
+            if Some(id.as_str()) == active_sandbox_id {
+                continue;
+            }
+            // Already terminating pods will disappear on their own; avoid
+            // counting repeated delete calls as cleanup failures.
+            if pod.metadata.deletion_timestamp.is_some() {
+                continue;
+            }
+            let Some(name) = pod.metadata.name.as_deref() else {
+                continue;
+            };
+            match self.delete_pod(name).await {
+                Ok(true) => deleted.push(id),
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(event = "orphan_cleanup_error", pod = %name, error = %error);
+                    failures.push(format!("{name}: {error}"));
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(deleted)
+        } else {
+            Err(BackendError::Internal(format!(
+                "failed to delete {} orphan pod(s): {}",
+                failures.len(),
+                bounded_preview(&failures.join("; "), 300)
+            )))
+        }
+    }
+}
+
+/// Build the pod spec for one sandbox. This function is pure so unit tests can
+/// assert every security-relevant field without a cluster.
+#[must_use]
+pub fn build_sandbox_pod(spec: &SandboxPodSpec) -> Pod {
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_NAME.to_owned(), SANDBOX_NAME_VALUE.to_owned());
+    labels.insert(LABEL_MANAGED_BY.to_owned(), MANAGED_BY_VALUE.to_owned());
+    labels.insert(LABEL_SANDBOX_ID.to_owned(), spec.sandbox_id.clone());
+
+    let annotations = spec.label.as_ref().map(|label| {
+        let mut map = BTreeMap::new();
+        map.insert(ANNOTATION_USER_LABEL.to_owned(), label.clone());
+        map
+    });
+
+    let requests = BTreeMap::from([
+        ("cpu".to_owned(), Quantity(spec.limits.cpu_request.clone())),
+        (
+            "memory".to_owned(),
+            Quantity(spec.limits.memory_request.clone()),
+        ),
+        (
+            "ephemeral-storage".to_owned(),
+            Quantity(spec.limits.ephemeral_storage_request.clone()),
+        ),
+    ]);
+    let limits = BTreeMap::from([
+        ("cpu".to_owned(), Quantity(spec.limits.cpu_limit.clone())),
+        (
+            "memory".to_owned(),
+            Quantity(spec.limits.memory_limit.clone()),
+        ),
+        (
+            "ephemeral-storage".to_owned(),
+            Quantity(spec.limits.ephemeral_storage_limit.clone()),
+        ),
+    ]);
+
+    let container = Container {
+        name: SANDBOX_CONTAINER_NAME.to_owned(),
+        image: Some(spec.image.clone()),
+        image_pull_policy: Some(spec.image_pull_policy.clone()),
+        command: Some(vec!["sleep".to_owned(), "infinity".to_owned()]),
+        env: Some(vec![
+            EnvVar {
+                name: "HOME".into(),
+                value: Some("/workspace".into()),
+                ..Default::default()
+            },
+            EnvVar {
+                name: "TMPDIR".into(),
+                value: Some("/tmp".into()),
+                ..Default::default()
+            },
+            EnvVar {
+                name: "DEBIAN_FRONTEND".into(),
+                value: Some("noninteractive".into()),
+                ..Default::default()
+            },
+            EnvVar {
+                name: "LANG".into(),
+                value: Some("C.UTF-8".into()),
+                ..Default::default()
+            },
+        ]),
+        resources: Some(ResourceRequirements {
+            requests: Some(requests),
+            limits: Some(limits),
+            ..Default::default()
+        }),
+        security_context: Some(SecurityContext {
+            run_as_user: Some(0),
+            run_as_group: Some(0),
+            run_as_non_root: Some(false),
+            allow_privilege_escalation: Some(false),
+            privileged: Some(false),
+            read_only_root_filesystem: Some(false),
+            capabilities: Some(Capabilities {
+                add: Some(
+                    SANDBOX_CAPABILITIES
+                        .iter()
+                        .map(|cap| (*cap).to_owned())
+                        .collect(),
+                ),
+                drop: Some(vec!["ALL".to_owned()]),
+            }),
+            seccomp_profile: Some(SeccompProfile {
+                type_: "RuntimeDefault".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: "workspace".into(),
+                mount_path: "/workspace".into(),
+                ..Default::default()
+            },
+            VolumeMount {
+                name: "tmp".into(),
+                mount_path: "/tmp".into(),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    };
+
+    Pod {
+        metadata: ObjectMeta {
+            name: Some(format!("sandbox-{}", spec.sandbox_id)),
+            namespace: Some(spec.namespace.clone()),
+            labels: Some(labels),
+            annotations,
+            ..Default::default()
+        },
+        spec: Some(k8s_openapi::api::core::v1::PodSpec {
+            runtime_class_name: Some(RUNTIME_CLASS.to_owned()),
+            restart_policy: Some("Never".into()),
+            active_deadline_seconds: Some(i64::from(spec.limits.active_deadline_seconds)),
+            automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
+            termination_grace_period_seconds: Some(1),
+            priority_class_name: Some(spec.priority_class.clone()),
+            service_account_name: Some("default".into()),
+            security_context: Some(PodSecurityContext {
+                run_as_user: Some(0),
+                run_as_group: Some(0),
+                run_as_non_root: Some(false),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            containers: vec![container],
+            volumes: Some(vec![
+                Volume {
+                    name: "workspace".into(),
+                    empty_dir: Some(EmptyDirVolumeSource {
+                        size_limit: Some(Quantity(spec.limits.workspace_size_limit.clone())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Volume {
+                    name: "tmp".into(),
+                    empty_dir: Some(EmptyDirVolumeSource {
+                        size_limit: Some(Quantity(spec.limits.tmp_size_limit.clone())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        }),
+        status: None,
+    }
+}
+
+async fn read_capped<R>(mut reader: R, limit: usize) -> (Vec<u8>, bool)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if output.len() < limit {
+                    let take = (limit - output.len()).min(read);
+                    output.extend_from_slice(&buffer[..take]);
+                    if take < read {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (output, truncated)
+}
+
+async fn collect_reader(mut task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+    if let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        result
+    } else {
+        task.abort();
+        (Vec::new(), false)
+    }
+}
+
+fn exit_code_from_status(status: &Status) -> Option<i32> {
+    if status.status.as_deref() == Some("Success") {
+        return Some(0);
+    }
+    if let Some(causes) = status
+        .details
+        .as_ref()
+        .and_then(|details| details.causes.as_ref())
+    {
+        for cause in causes {
+            if cause.reason.as_deref() == Some("ExitCode")
+                && let Some(message) = cause.message.as_deref()
+                && let Ok(code) = message.trim().parse::<i32>()
+            {
+                return Some(code);
+            }
+        }
+    }
+    if status.reason.as_deref() == Some("NonZeroExitCode") {
+        return Some(1);
+    }
+    None
+}
+
+fn map_helper_failure(output: &AttachedOutput) -> BackendError {
+    match output.exit_code {
+        Some(2) => BackendError::FileNotFound,
+        Some(20) => BackendError::PathEscape,
+        Some(22) => BackendError::Invalid("invalid path".into()),
+        Some(21) => BackendError::Invalid("target is not a regular file".into()),
+        Some(27) => BackendError::FileTooLarge,
+        code => BackendError::Internal(format!(
+            "file transfer helper failed (exit {}): {}",
+            code.map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+            bounded_preview(&String::from_utf8_lossy(&output.stderr), 200)
+        )),
+    }
+}
+
+fn pod_container_ready(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.container_statuses.as_ref())
+        .is_some_and(|statuses| {
+            statuses
+                .iter()
+                .any(|status| status.name == SANDBOX_CONTAINER_NAME && status.ready)
+        })
+}
+
+fn pod_waiting_state(pod: &Pod) -> Option<String> {
+    let statuses = pod.status.as_ref()?.container_statuses.as_ref()?;
+    for status in statuses {
+        if let Some(state) = &status.state {
+            if let Some(waiting) = &state.waiting {
+                let reason = waiting.reason.clone().unwrap_or_else(|| "Waiting".into());
+                return Some(match &waiting.message {
+                    Some(message) if !message.is_empty() => {
+                        format!("{reason}: {}", bounded_preview(message, 160))
+                    }
+                    _ => reason,
+                });
+            }
+            if let Some(terminated) = &state.terminated {
+                return Some(format!(
+                    "terminated ({}): {}",
+                    terminated.exit_code,
+                    bounded_preview(terminated.message.as_deref().unwrap_or(""), 120)
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn map_kube_error(error: kube::Error) -> BackendError {
+    match error {
+        kube::Error::Api(api_error) if api_error.code == 404 => BackendError::NotFound,
+        other => BackendError::Kubernetes(bounded_preview(&other.to_string(), 400)),
+    }
+}
+
+/// Sanitize a string for logs and error details: collapse control characters
+/// (including newlines) and bound the length.
+pub(crate) fn bounded_preview(value: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if out.chars().count() >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Encode bytes as standard base64 (test helper for the embedded script).
+#[must_use]
+pub fn encode_base64(data: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ExecRequest;
+
+    fn test_spec() -> SandboxPodSpec {
+        SandboxPodSpec {
+            sandbox_id: "sbx-0123456789ab".into(),
+            namespace: "sandbox-workloads".into(),
+            image: "ghcr.io/quangnguyenn98/sandbox-image:0.1.0".into(),
+            image_pull_policy: "IfNotPresent".into(),
+            priority_class: "sandbox-workloads-low".into(),
+            limits: ResourceLimits::default(),
+            label: Some("test label".into()),
+        }
+    }
+
+    #[test]
+    fn pod_spec_enforces_security_invariants() {
+        let pod = build_sandbox_pod(&test_spec());
+        let metadata = &pod.metadata;
+        assert_eq!(metadata.name.as_deref(), Some("sandbox-sbx-0123456789ab"));
+        assert_eq!(metadata.namespace.as_deref(), Some("sandbox-workloads"));
+        let labels = metadata.labels.as_ref().unwrap();
+        assert_eq!(
+            labels.get(LABEL_NAME).map(String::as_str),
+            Some(SANDBOX_NAME_VALUE)
+        );
+        assert_eq!(
+            labels.get(LABEL_MANAGED_BY).map(String::as_str),
+            Some(MANAGED_BY_VALUE)
+        );
+        assert_eq!(
+            labels.get(LABEL_SANDBOX_ID).map(String::as_str),
+            Some("sbx-0123456789ab")
+        );
+        assert_eq!(
+            metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(ANNOTATION_USER_LABEL))
+                .map(String::as_str),
+            Some("test label")
+        );
+
+        let spec = pod.spec.as_ref().unwrap();
+        assert_eq!(spec.runtime_class_name.as_deref(), Some("gvisor"));
+        assert_eq!(spec.restart_policy.as_deref(), Some("Never"));
+        assert_eq!(spec.active_deadline_seconds, Some(14_400));
+        assert_eq!(spec.automount_service_account_token, Some(false));
+        assert_eq!(spec.enable_service_links, Some(false));
+        assert_eq!(spec.termination_grace_period_seconds, Some(1));
+        assert_eq!(spec.host_network, None);
+        assert_eq!(spec.host_pid, None);
+        assert_eq!(spec.host_ipc, None);
+        assert_eq!(spec.init_containers.as_ref().map_or(0, Vec::len), 0);
+        assert_eq!(
+            spec.priority_class_name.as_deref(),
+            Some("sandbox-workloads-low")
+        );
+        assert_eq!(spec.service_account_name.as_deref(), Some("default"));
+
+        let pod_security = spec.security_context.as_ref().unwrap();
+        assert_eq!(pod_security.run_as_user, Some(0));
+        assert_eq!(
+            pod_security
+                .seccomp_profile
+                .as_ref()
+                .map(|p| p.type_.as_str()),
+            Some("RuntimeDefault")
+        );
+
+        assert_eq!(spec.containers.len(), 1);
+        let container = &spec.containers[0];
+        assert_eq!(container.name, "sandbox");
+        assert_eq!(
+            container.image.as_deref(),
+            Some("ghcr.io/quangnguyenn98/sandbox-image:0.1.0")
+        );
+        assert_eq!(
+            container.command,
+            Some(vec!["sleep".to_owned(), "infinity".to_owned()])
+        );
+        let env: BTreeMap<_, _> = container
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|e| (e.name.as_str(), e.value.as_deref().unwrap()))
+            .collect();
+        assert_eq!(env.get("HOME"), Some(&"/workspace"));
+        assert_eq!(env.get("TMPDIR"), Some(&"/tmp"));
+
+        let sc = container.security_context.as_ref().unwrap();
+        assert_eq!(sc.run_as_user, Some(0));
+        assert_eq!(sc.allow_privilege_escalation, Some(false));
+        assert_eq!(sc.privileged, Some(false));
+        assert_eq!(sc.read_only_root_filesystem, Some(false));
+        assert_eq!(
+            sc.seccomp_profile.as_ref().map(|p| p.type_.as_str()),
+            Some("RuntimeDefault")
+        );
+        let caps = sc.capabilities.as_ref().unwrap();
+        assert_eq!(caps.drop, Some(vec!["ALL".to_owned()]));
+        let added = caps.add.as_ref().unwrap();
+        for dangerous in [
+            "SYS_ADMIN",
+            "NET_ADMIN",
+            "NET_RAW",
+            "SYS_PTRACE",
+            "SYS_CHROOT",
+            "MKNOD",
+            "NET_BIND_SERVICE",
+            "SETPCAP",
+        ] {
+            assert!(
+                !added.iter().any(|c| c == dangerous),
+                "{dangerous} must not be added"
+            );
+        }
+        for allowed in SANDBOX_CAPABILITIES {
+            assert!(added.iter().any(|c| c == allowed), "missing {allowed}");
+        }
+
+        let resources = container.resources.as_ref().unwrap();
+        let limits = resources.limits.as_ref().unwrap();
+        assert_eq!(limits.get("cpu").map(|q| q.0.as_str()), Some("2"));
+        assert_eq!(limits.get("memory").map(|q| q.0.as_str()), Some("2Gi"));
+        assert_eq!(
+            limits.get("ephemeral-storage").map(|q| q.0.as_str()),
+            Some("6Gi")
+        );
+        let requests = resources.requests.as_ref().unwrap();
+        assert_eq!(requests.get("cpu").map(|q| q.0.as_str()), Some("100m"));
+        assert_eq!(requests.get("memory").map(|q| q.0.as_str()), Some("128Mi"));
+
+        let mounts: BTreeMap<_, _> = container
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|m| (m.mount_path.as_str(), m.name.as_str()))
+            .collect();
+        assert_eq!(mounts.get("/workspace"), Some(&"workspace"));
+        assert_eq!(mounts.get("/tmp"), Some(&"tmp"));
+
+        let volumes = spec.volumes.as_ref().unwrap();
+        assert_eq!(volumes.len(), 2);
+        for volume in volumes {
+            let empty_dir = volume.empty_dir.as_ref().expect("volumes must be emptyDir");
+            assert!(volume.host_path.is_none());
+            assert!(volume.persistent_volume_claim.is_none());
+            assert!(volume.secret.is_none());
+            assert!(volume.config_map.is_none());
+            let size = empty_dir.size_limit.as_ref().map(|q| q.0.as_str());
+            match volume.name.as_str() {
+                "workspace" => assert_eq!(size, Some("4Gi")),
+                "tmp" => assert_eq!(size, Some("1Gi")),
+                other => panic!("unexpected volume {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pod_spec_without_label_has_no_annotations() {
+        let mut spec = test_spec();
+        spec.label = None;
+        let pod = build_sandbox_pod(&spec);
+        assert!(pod.metadata.annotations.is_none());
+    }
+
+    #[test]
+    fn exec_wrapper_and_helper_script_contain_required_guards() {
+        assert!(EXEC_WRAPPER.contains("realpath -m"));
+        assert!(EXEC_WRAPPER.contains("/workspace|/workspace/*"));
+        assert!(EXEC_WRAPPER.contains("timeout --kill-after=5s"));
+        assert!(EXEC_WRAPPER.contains("bash -lc"));
+        assert!(FILE_HELPER_SCRIPT.contains("O_NOFOLLOW"));
+        assert!(FILE_HELPER_SCRIPT.contains("dir_fd=fd"));
+        assert!(FILE_HELPER_SCRIPT.contains("file too large"));
+    }
+
+    #[test]
+    fn helper_script_runs_upload_download_and_rejects_escapes() {
+        // Validate the embedded Python helper against a temp workspace when
+        // python3 is available locally.
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .output();
+        if python.is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("sandbox-mcp-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let run = |mode: &str, path: &str, limit: &str, input: &[u8]| {
+            use std::io::Write as _;
+            let mut child = std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    FILE_HELPER_SCRIPT,
+                    mode,
+                    root.to_str().unwrap(),
+                    path,
+                    limit,
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let uploaded = run("upload", "dir/sub/file.txt", "1048576", b"hello world");
+        assert_eq!(uploaded.status.code(), Some(0), "{uploaded:?}");
+        assert_eq!(
+            std::fs::read(root.join("dir/sub/file.txt")).unwrap(),
+            b"hello world"
+        );
+
+        let downloaded = run("download", "dir/sub/file.txt", "1048576", b"");
+        assert_eq!(downloaded.status.code(), Some(0));
+        assert_eq!(downloaded.stdout, b"hello world");
+
+        let too_large = run("upload", "big.bin", "4", b"12345");
+        assert_eq!(too_large.status.code(), Some(27));
+
+        let traversal = run("upload", "../escape.txt", "100", b"x");
+        assert_eq!(traversal.status.code(), Some(22));
+
+        std::os::unix::fs::symlink("/etc/passwd", root.join("link")).unwrap();
+        let symlink_read = run("download", "link", "100", b"");
+        assert_eq!(symlink_read.status.code(), Some(20));
+
+        let symlink_write = run("upload", "link", "100", b"x");
+        assert_eq!(symlink_write.status.code(), Some(20));
+
+        std::os::unix::fs::symlink("/tmp", root.join("dirlink")).unwrap();
+        let symlink_dir = run("upload", "dirlink/x", "100", b"x");
+        assert_eq!(symlink_dir.status.code(), Some(20));
+
+        let missing = run("download", "missing.txt", "100", b"");
+        assert_eq!(missing.status.code(), Some(2));
+
+        let directory = run("download", "dir", "100", b"");
+        assert_eq!(directory.status.code(), Some(21));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exit_code_extraction_handles_success_failure_and_missing() {
+        let status = Status {
+            status: Some("Success".into()),
+            ..Default::default()
+        };
+        assert_eq!(exit_code_from_status(&status), Some(0));
+
+        let status = Status {
+            status: Some("Failure".into()),
+            reason: Some("NonZeroExitCode".into()),
+            ..Default::default()
+        };
+        assert_eq!(exit_code_from_status(&status), Some(1));
+
+        let status = Status {
+            status: Some("Failure".into()),
+            details: Some(
+                k8s_openapi::apimachinery::pkg::apis::meta::v1::StatusDetails {
+                    causes: Some(vec![
+                        k8s_openapi::apimachinery::pkg::apis::meta::v1::StatusCause {
+                            reason: Some("ExitCode".into()),
+                            message: Some("42".into()),
+                            field: None,
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        };
+        assert_eq!(exit_code_from_status(&status), Some(42));
+    }
+
+    #[tokio::test]
+    async fn pod_name_rejects_invalid_ids_and_accepts_generated_ids() {
+        assert_eq!(
+            KubernetesGvisorBackend::pod_name("sbx-0123456789ab").unwrap(),
+            "sandbox-sbx-0123456789ab"
+        );
+        assert!(KubernetesGvisorBackend::pod_name("BAD_ID").is_err());
+        assert!(KubernetesGvisorBackend::pod_name("").is_err());
+        assert!(KubernetesGvisorBackend::pod_name(&"a".repeat(41)).is_err());
+    }
+
+    #[test]
+    fn preview_is_bounded_and_single_line() {
+        let text = "line1\nline2\t\u{0007}".repeat(100);
+        let preview = bounded_preview(&text, 40);
+        assert!(preview.chars().count() <= 41);
+        assert!(!preview.contains('\n'));
+        assert!(!preview.contains('\t'));
+    }
+
+    #[test]
+    fn exec_request_shape_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<KubernetesGvisorBackend>();
+        let _ = ExecRequest {
+            command: "echo hi".into(),
+            cwd: "/workspace".into(),
+            timeout_secs: 10,
+            capture_limit_bytes: 1024,
+        };
+        let _ = encode_base64(b"abc");
+    }
+}

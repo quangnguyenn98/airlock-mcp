@@ -1,0 +1,10 @@
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: sandbox-workloads-low
+value: -100
+globalDefault: false
+preemptionPolicy: Never
+description: >-
+  Low-priority class for untrusted sandbox pods. Sandboxes never preempt
+  production workloads; heavy sandbox usage yields to everything else.

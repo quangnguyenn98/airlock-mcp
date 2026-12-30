@@ -1,0 +1,175 @@
+# Threat model
+
+This document describes what `sandbox-mcp` protects, what it explicitly does
+not protect, and the assumptions a deployment must preserve. It is written for
+the v1 Kubernetes gVisor backend.
+
+## Assets
+
+1. **Cluster and node control plane**: Kubernetes API credentials of the
+   `sandbox-mcp` ServiceAccount, cluster secrets, and node filesystems.
+2. **Caller state**: the MCP client's Pod, filesystem/PVC, configuration, API
+   keys, and other credentials.
+3. **Other workloads and private networks**: cluster Services, Pod IPs, private
+   LAN/VPC ranges, and cloud instance metadata (for example
+   `169.254.169.254`).
+4. **`sandbox-mcp` bearer token and audit trail**: the shared token guarding
+   `/mcp`, and structured logs/metrics.
+5. **Cluster availability**: CPU, memory, disk, and scheduling capacity.
+
+## Actors and trust boundaries
+
+- **Untrusted code and data**: anything executed by `sandbox_exec` or fetched
+  from the internet/uploaded into the sandbox. Prompt injection can cause the
+  model to run arbitrary commands and try to read credentials or reach internal
+  services. Treat the sandbox contents as attacker-controlled.
+- **MCP client**: trusted to hold the bearer token and call the tool surface.
+  NetworkPolicy limits `/mcp` ingress to pods labeled
+  `sandbox-mcp.io/client: "true"` (plus metrics scraping from the monitoring
+  namespace).
+- **`sandbox-mcp` server**: trusted control plane. It holds a scoped
+  ServiceAccount that can only manage Pods/exec/logs in the sandbox namespace.
+- **Kubernetes API and admission**: trusted. The ValidatingAdmissionPolicy
+  enforces the sandbox Pod contract fail-closed.
+- **gVisor (`runsc`)**: the isolation boundary between sandbox syscalls and the
+  host kernel. It is a user-space kernel, not a hardware virtual machine.
+
+```text
+untrusted code ──syscalls──▶ gVisor runsc ──► host kernel
+       │                          │
+       │ no creds/PVC/host mount  │ no private network egress
+       ▼                          ▼
+  sandbox Pod                Kubernetes API (only sandbox-mcp SA,
+  (namespace sandbox-workloads)  scoped to sandbox-workloads)
+```
+
+## What is enforced
+
+### Pod contract (server + admission policy)
+
+Every Pod in the sandbox namespace must satisfy all of the following
+(`deploy/kustomize/admission-policy.yaml`, fail closed):
+
+- `runtimeClassName: gvisor` (handler `runsc`); missing or `runc` is denied.
+- `restartPolicy: Never`, `activeDeadlineSeconds` set and ≤ 14400,
+  `terminationGracePeriodSeconds` ≤ 5, `enableServiceLinks: false`.
+- `automountServiceAccountToken: false`; only the `default` ServiceAccount name
+  is allowed.
+- No host namespaces (`hostNetwork`, `hostPID`, `hostIPC` false/absent).
+- Exactly one container (no init/ephemeral containers), named `sandbox`, using
+  the exact image configured in `sandbox-mcp-config`.
+- Container `privileged: false`, `allowPrivilegeEscalation: false`,
+  seccomp `RuntimeDefault`.
+- Capabilities drop `ALL`, adding only the minimal package-manager allowlist
+  (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `SETFCAP`, `SETGID`,
+  `SETUID`). Dangerous capabilities (`SYS_ADMIN`, `NET_ADMIN`, `NET_RAW`,
+  `SYS_PTRACE`, `SYS_CHROOT`, `MKNOD`, `NET_BIND_SERVICE`, `SETPCAP`) are
+  denied.
+- At most two volumes, all `emptyDir` — no hostPath, PVC, Secret, ConfigMap, or
+  projected volumes.
+- CPU, memory, and ephemeral-storage requests/limits are required; a
+  `LimitRange` caps them at 2 CPU / 2 GiB / 6 GiB and a `ResourceQuota` limits
+  the namespace to 2 Pods and aggregate caps.
+- Required labels identify the sandbox and the managing server.
+
+The server constructs this spec in `src/backend/kubernetes.rs` and unit tests
+assert every field. `HOME=/workspace` and `TMPDIR=/tmp`; `/workspace` is a 4 GiB
+`emptyDir`, `/tmp` a 1 GiB `emptyDir`. The container rootfs is writable but
+ephemeral (inside the sandbox Pod).
+
+### Credentials and data boundary
+
+- The sandbox Pod has no ServiceAccount token projected, no PVC, and no mounts
+  from the caller or host.
+- The sandbox starts empty. Files cross the boundary only through
+  `sandbox_upload` / `sandbox_download`, limited to 2 MiB per file, with paths
+  relative to `/workspace` (absolute paths, `.`/`..`, empty components,
+  backslashes, control characters rejected). Inside the sandbox, a Python
+  helper walks path components with `O_NOFOLLOW` and directory file descriptors
+  so symlinks created by sandbox code cannot read or write outside `/workspace`.
+- Command output returned to the model is capped at 256 KiB combined with a
+  truncation marker. Logs contain bounded command previews and metadata, never
+  full output or file contents.
+
+### Network
+
+- Sandbox Pods: **no ingress**; egress only DNS (CoreDNS in `kube-system`) and
+  public IPv4 internet with `169.254.0.0/16` (metadata/link-local),
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and `100.64.0.0/10`
+  excluded. Public internet access is intentional (package installs,
+  downloads).
+- `sandbox-mcp`: ingress only on 8080 from pods labeled
+  `sandbox-mcp.io/client: "true"` and on 9090 from the monitoring namespace;
+  egress only DNS and the configured Kubernetes API endpoint.
+- The bearer token is required on every `/mcp` request and compared in
+  constant time over SHA-256 digests. Missing/invalid tokens get `401`; token
+  values are never logged. The server fails closed if no valid token is
+  configured.
+
+### Lifecycle and resource bounds
+
+- Single active sandbox slot per server instance.
+- Idle TTL (default 30 min) and hard maximum lifetime (default 4 h), with a
+  background loop plus a check before every operation. In-flight operations
+  pause idle expiry but not the max lifetime.
+- `sandbox_exec` timeout default 120 s, max 600 s. Remote commands run under
+  GNU `timeout --kill-after=5s`; the host exec stream is dropped if the remote
+  stream hangs. Fresh `bash -lc` shell per call; filesystem persists.
+- Explicit `sandbox_destroy` and graceful shutdown delete the Pod; orphaned
+  labeled Pods from a previous server process are removed by the cleanup loop.
+- `sandbox-mcp` itself runs non-root (uid 65532), read-only rootfs, dropped
+  capabilities, seccomp `RuntimeDefault`, and a low priority class (`-100`,
+  no preemption) applies to sandboxes so they cannot displace production.
+
+## Residual risks and non-goals
+
+- **gVisor is not a VM.** A gVisor or kernel vulnerability could allow escape
+  to the host. Full kernel-escape containment is a non-goal for v1; gVisor is
+  preferred over `runc` for syscall isolation, not as a hardware boundary.
+- **Root inside the sandbox is intentional.** It is scoped to the ephemeral
+  gVisor container; package managers need it. The sandbox can still attack its
+  own container (e.g. remove its own tools) — that only affects the sandbox.
+- **Public egress abuse.** Untrusted code can download arbitrary content, scan
+  or attack public hosts, or exfiltrate data the user gave it (for example files
+  uploaded into the sandbox). Do not upload secrets. Rate-limit or firewall
+  egress at the cluster edge if needed.
+- **CNI enforcement.** NetworkPolicy correctness depends on the CNI (and on
+  `kube-network-policies`/Cilium/etc. enforcing policy for gVisor Pods). Verify
+  with `tests/smoke/isolation-egress.sh` on your cluster. IPv6 egress is not
+  allowed in the base policy; add explicit IPv6 rules for dual-stack clusters.
+- **Node sysctl tradeoff.** On Talos, the gVisor extension requires relaxing
+  `user.max_user_namespaces` from the KSPP default `0` to a non-zero value (see
+  `docs/talos-gvisor.md`). This weakens one host hardening default.
+- **Single-operator design.** One shared bearer token, one active sandbox slot,
+  in-memory state, and a single replica are intentional simplifications. It is
+  not hardened multi-tenant isolation, has no per-user quotas or per-conversation
+  sandbox keying, and scaling the Deployment horizontally can create more than
+  one active sandbox.
+- **Token theft.** Anyone who can read the Secret or the client config can run
+  code in the sandbox. Rotate the token if exposed and restrict which pods can
+  reach `/mcp`.
+- **Admission policy config coupling.** The allowed sandbox image comes from the
+  `sandbox-mcp-config` ConfigMap. Anyone who can edit that ConfigMap in the
+  control namespace can change the allowed image; protect that namespace's
+  write access (and the `sandbox-mcp` ServiceAccount has no ConfigMap write
+  permissions).
+- **Availability.** Sandbox workloads share the node with other workloads;
+  limits, quota, low priority, and single-slot lifecycle bound but do not
+  eliminate resource contention (for example node disk pressure from
+  ephemeral-storage or node-level kernel CPU usage).
+
+## Deployment assumptions to preserve
+
+1. The ValidatingAdmissionPolicy and Binding are installed and not disabled;
+   `runtimeClassName: gvisor` maps to a real `runsc` RuntimeClass on every
+   schedulable node (or use a nodeSelector).
+2. The `sandbox-mcp` Role stays scoped to the sandbox namespace and does not
+   gain `pods/attach`, `create pods` outside it, Secrets, or cluster-wide
+   permissions.
+3. The sandbox NetworkPolicy is enforced by the CNI and its private/metadata
+   exclusions are kept. Add IPv6 exclusions if the cluster is dual-stack.
+4. The bearer token Secret is stored securely, rotated when needed, and the
+   NetworkPolicy client label is only granted to intended callers.
+5. `sandbox-mcp` runs a single replica with a read-only rootfs and non-root
+   identity; do not grant it additional privileges or mount secrets beyond the
+   token.

@@ -1,0 +1,10 @@
+# Pin the sandbox image by digest. The same ConfigMap value is read by the
+# ValidatingAdmissionPolicy as the only image allowed in sandbox-workloads, so
+# changing it here updates both the server and the admission rule.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-mcp-config
+  namespace: sandbox-mcp
+data:
+  SANDBOX_MCP_SANDBOX_IMAGE: "ghcr.io/quangnguyenn98/sandbox-image@sha256:0000000000000000000000000000000000000000000000000000000000000000"

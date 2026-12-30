@@ -1,0 +1,79 @@
+# Kubernetes manifests (Kustomize)
+
+The base renders with Kustomize. Kustomize only is supported for v1 (no Helm
+chart is included):
+
+```sh
+kustomize build deploy/kustomize > /tmp/sandbox-mcp.yaml
+```
+
+Before applying, configure the values below. `deploy/overlays/example`
+is a template overlay for them.
+
+## Required configuration
+
+| What | Where | Notes |
+|---|---|---|
+| Bearer token Secret | `sandbox-mcp/sandbox-mcp-token`, key `token` | Create out of band, never commit. At least 16 ASCII characters, no whitespace; 32 random bytes recommended. The server fails closed without it. |
+| Kubernetes API egress CIDR | `NetworkPolicy/sandbox-mcp` egress rule | The base contains the RFC 5737 placeholder `192.0.2.0/24`. Replace it with your API server endpoint or service VIP. |
+| Image digests | `Deployment/sandbox-mcp` and `ConfigMap/sandbox-mcp-config` (`SANDBOX_MCP_SANDBOX_IMAGE`) | Pin both by digest for reproducible, tamper-evident releases. |
+| MCP client ingress | Pod label `sandbox-mcp.io/client: "true"` | The NetworkPolicy allows port 8080 from any namespace's pods carrying this label. |
+| Monitoring ingress (optional) | Namespace label `kubernetes.io/metadata.name: monitoring` | Allows scraping port 9090. Change the selector if Prometheus runs elsewhere. |
+
+## What the base creates
+
+- **Namespaces**: `sandbox-mcp` (control plane, Pod Security `restricted`) and
+  `sandbox-workloads` (sandboxes, Pod Security `baseline`).
+  `baseline` is intentional: sandboxes run as root *inside* gVisor with a
+  writable rootfs and explicit capabilities so `apt-get`/`pip`/`npm` work.
+  `restricted` would reject that. The admission policy below is stricter than
+  both profiles and fails closed.
+- **RuntimeClass `gvisor`** with handler `runsc`. See `docs/talos-gvisor.md`.
+- **PriorityClass `sandbox-workloads-low`** (`value: -100`,
+  `preemptionPolicy: Never`) so sandboxes cannot preempt production pods.
+- **ServiceAccount/Role/RoleBinding** scoped to `sandbox-workloads` only:
+  pods get/list/watch/create/delete, pods/exec create/get, pods/log get.
+- **ResourceQuota** (`pods: 2`, CPU/memory/ephemeral-storage caps aligned with
+  two sandbox pods) and **LimitRange** (default/max 2 CPU, 2 GiB memory, 6 GiB
+  ephemeral-storage).
+- **ValidatingAdmissionPolicy + Binding** (fail closed, `validationActions:
+  [Deny]`) on every Pod in `sandbox-workloads`. It requires `runtimeClassName:
+  gvisor`, `automountServiceAccountToken: false`, no host namespaces, no
+  privileged containers, seccomp `RuntimeDefault`, drop `ALL` capabilities with
+  at most the minimal package-manager allowlist, only `emptyDir` volumes, the
+  exact sandbox image from `sandbox-mcp-config`, required labels, and resource
+  requests/limits. The allowed image is read from the `sandbox-mcp-config`
+  ConfigMap via `paramRef`, so server config and admission cannot drift; if the
+  ConfigMap is missing the binding denies.
+- **Deployment `sandbox-mcp`**: one replica (`Recreate` strategy), non-root uid
+  65532, read-only rootfs, dropped capabilities, seccomp `RuntimeDefault`,
+  50m/128Mi requests, 500m/256Mi limits, HTTP probes on `/healthz`/`/readyz`.
+- **Service `sandbox-mcp`** (ClusterIP): port 8080 (`http`) and 9090
+  (`metrics`).
+- **NetworkPolicies**:
+  - `sandbox-mcp`: ingress only from pods labeled
+    `sandbox-mcp.io/client: "true"` on 8080 and from namespace `monitoring` on
+    9090; egress only DNS and the Kubernetes API CIDR.
+  - `sandbox-workloads`: no ingress; egress only DNS plus public IPv4 excluding
+    `169.254.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and
+    `100.64.0.0/10`. Add an IPv6 rule on dual-stack clusters.
+
+## Notes and caveats
+
+- **Single replica only.** The active sandbox slot and TTL timers are in
+  process memory. Scaling the Deployment above one replica can create two
+  active sandboxes; the ResourceQuota allows two pods only to give headroom for
+  a terminating pod during replacement.
+- **Kubelet probes vs. ingress NetworkPolicy.** Some CNIs evaluate node-originated
+  probe traffic against NetworkPolicy. If `/healthz` probes fail after applying,
+  add an ingress rule on port 8080 allowing your node CIDR.
+- **gVisor on all schedulable nodes.** `RuntimeClass/gvisor` selects
+  `kubernetes.io/os: linux`; add a `nodeSelector` matching only nodes with the
+  `runsc` handler if your cluster is mixed.
+- **Namespace renames.** Manifests hardcode `sandbox-mcp` and
+  `sandbox-workloads`; a downstream overlay that needs different names should
+  rewrite namespaces/references consistently (and the admission policy's
+  `matchConditions`, `matchResources`, and `paramRef`).
+- **ServiceMonitor** is optional because the CRD is not present in every
+  cluster: add `deploy/kustomize/optional/monitoring` from an overlay when
+  Prometheus Operator is installed.

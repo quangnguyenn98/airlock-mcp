@@ -1,0 +1,116 @@
+# Using sandbox-mcp with ZeroClaw (generic example)
+
+ZeroClaw is one MCP client known to work with `sandbox-mcp`'s Streamable HTTP
+endpoint. This page is an unaffiliated example; confirm field names and limits
+against the ZeroClaw version you run.
+
+## What was verified
+
+With ZeroClaw v0.9.1's `transport = "http"` client:
+
+- Client requests are JSON-RPC POSTs with
+  `Accept: application/json, text/event-stream` and `Content-Type:
+  application/json`.
+- `initialize` negotiates protocol version `2024-11-05`. `rmcp`'s Streamable
+  HTTP server in legacy-session mode returns a `Mcp-Session-Id` response
+  header and `text/event-stream` (SSE) framing. The client reads
+  `Mcp-Session-Id`, sends it on later requests, and parses the first JSON-RPC
+  message event from the SSE stream.
+- `notifications/initialized` is sent without an `id`; the server answers `202
+  Accepted` with an empty body, which the client accepts.
+- If a session is stale (server restart or session timeout), the server answers
+  `404` and the client resets its session and re-initializes.
+- MCP session ids are connection-level, not per conversation, so `sandbox-mcp`
+  keeps a single active sandbox slot shared by all sessions; pass `sandbox_id`
+  when you have one and destroy it when the task is done.
+- Tool names registered in ZeroClaw are `<server_name>__<tool_name>`, for
+  example `sandbox_personal__sandbox_exec` (separator is `__`).
+- The client's `max_response_bytes` caps the response body. `sandbox_download`
+  returns at most 2 MiB of file data (base64 for binary), about 2.8 MiB encoded,
+  so `4194304` (4 MiB) is sufficient.
+- ZeroClaw validates `tool_timeout_secs` with a maximum of **600 seconds**.
+  `sandbox_exec` itself allows up to 600 s, so a command that runs the full
+  600 s can hit the client timeout before the server replies. Either keep
+  commands at roughly 590 s or less, or lower
+  `SANDBOX_MCP_EXEC_MAX_TIMEOUT_SECS` (for example to 570) so the server
+  always returns before the client gives up.
+
+## Example configuration (placeholders only)
+
+Add a server definition, a bundle that grants it, and a grant on your agent.
+Keep the token out of git: inject it with your secret templating mechanism or
+an environment substitution step. `headers` is treated as secret by ZeroClaw.
+
+```toml
+[[mcp.servers]]
+name = "sandbox_personal"          # tools appear as sandbox_personal__sandbox_*
+transport = "http"
+url = "http://sandbox-mcp:8080/mcp" # or http://sandbox-mcp.<namespace>.svc.cluster.local:8080/mcp
+tool_timeout_secs = 600            # client maximum; see note above
+max_response_bytes = 4194304       # 4 MiB, enough for a 2 MiB base64 download
+
+[mcp.servers.headers]
+Authorization = "Bearer {{ .sandbox_mcp_token }}"   # replace with your templating/secret mechanism
+
+[mcp_bundles.personal_sandbox]
+servers = ["sandbox_personal"]
+
+[agents.default]
+# Keep your existing bundles; add personal_sandbox.
+mcp_bundles = ["personal_sandbox"]
+```
+
+Tool names you may want in a risk profile's `auto_approve` list (confirm the
+schema for your ZeroClaw version):
+
+```toml
+[risk_profiles.default]
+auto_approve = [
+  "sandbox_personal__sandbox_create",
+  "sandbox_personal__sandbox_exec",
+  "sandbox_personal__sandbox_upload",
+  "sandbox_personal__sandbox_download",
+  "sandbox_personal__sandbox_status",
+  "sandbox_personal__sandbox_destroy",
+]
+```
+
+A full placeholder file is in
+[examples/zeroclaw-config.toml](../examples/zeroclaw-config.toml).
+
+## Network and auth checklist
+
+- Create the `sandbox-mcp-token` Secret in the `sandbox-mcp` namespace (key
+  `token`) and inject the same value into the ZeroClaw config template.
+- Label the ZeroClaw Pod with `sandbox-mcp.io/client: "true"` so the
+  `sandbox-mcp` NetworkPolicy allows ingress on port 8080.
+- Keep the sandbox-mcp Service ClusterIP; do not expose it outside the
+  cluster. It is HTTP inside the cluster and relies on NetworkPolicy plus the
+  bearer token.
+- Granting `sandbox_exec` auto-approval lets the model run arbitrary commands
+  by design. The sandbox has no credentials or private network access, but it
+  does have public internet access; review your risk profile and agent policy.
+- ZeroClaw's own workspace/PVC is never mounted into the sandbox; move files
+  explicitly with `sandbox_upload` / `sandbox_download`.
+
+## Generic MCP client example
+
+Any MCP Streamable HTTP client that supports custom headers works:
+
+```json
+{
+  "mcpServers": {
+    "sandbox": {
+      "type": "http",
+      "url": "http://sandbox-mcp.sandbox-mcp.svc.cluster.local:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer <SANDBOX_MCP_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+The server name is chosen by the client; the tools are always
+`sandbox_create`, `sandbox_exec`, `sandbox_upload`, `sandbox_download`,
+`sandbox_status`, and `sandbox_destroy`.
