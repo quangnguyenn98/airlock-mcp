@@ -15,7 +15,7 @@ categories = ["command-line-utilities", "web-programming"]
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["http1", "json", "tokio"] }
-base64 = "0.22"
+base64 = "0.23"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures = "0.3"
