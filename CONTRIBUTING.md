@@ -1,7 +1,7 @@
 # Contributing
 
-Thanks for your interest in improving `sandbox-mcp`. Issues and pull requests
-are welcome.
+Thanks for your interest in improving `airlock-mcp` (`sandbox-mcp`). Issues
+and pull requests are welcome.
 
 ## Ground rules
 

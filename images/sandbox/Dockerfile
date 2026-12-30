@@ -17,7 +17,7 @@ FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae78
 LABEL org.opencontainers.image.title="sandbox-image" \
       org.opencontainers.image.description="Multi-language sandbox rootfs for sandbox-mcp (gVisor)" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/quangnguyenn98/sandbox-mcp"
+      org.opencontainers.image.source="https://github.com/quangnguyenn98/airlock-mcp"
 
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules

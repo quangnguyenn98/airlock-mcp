@@ -1,9 +1,9 @@
-# sandbox-mcp
+# airlock-mcp
 
-An MCP server that gives AI agents on-demand, isolated code-execution sandboxes
-on Kubernetes using [gVisor](https://gvisor.dev/).
+An MCP airlock that gives AI agents on-demand, isolated code-execution
+sandboxes on Kubernetes using [gVisor](https://gvisor.dev/).
 
-`sandbox-mcp` runs as a small Rust service in your cluster. It creates ephemeral
+The project ships `sandbox-mcp`, a small Rust service in your cluster. It creates ephemeral
 `RuntimeClass: gvisor` Pods in a dedicated namespace, exposes a small MCP tool
 surface (`create`, `exec`, `upload`, `download`, `status`, `destroy`), and
 enforces lifecycle, resource, network, and file-transfer limits. Sandbox Pods

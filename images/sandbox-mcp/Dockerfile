@@ -23,7 +23,7 @@ FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c
 LABEL org.opencontainers.image.title="sandbox-mcp" \
       org.opencontainers.image.description="MCP server exposing ephemeral gVisor sandboxes on Kubernetes" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/quangnguyenn98/sandbox-mcp"
+      org.opencontainers.image.source="https://github.com/quangnguyenn98/airlock-mcp"
 
 COPY --from=builder /build/target/release/sandbox-mcp /usr/local/bin/sandbox-mcp
 
