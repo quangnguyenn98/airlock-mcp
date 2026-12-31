@@ -136,7 +136,9 @@ ephemeral (inside the sandbox Pod).
 - Sandbox Pods carry an immutable `sandbox-mcp.io/network` label chosen at
   create time via `sandbox_create.network` (`public` default, or `none`). The
   admission policy requires the label to be present and one of those two
-  values; a conflicting create request returns `NETWORK_MISMATCH`.
+  values. With `max_sandboxes=1`, a conflicting create against the active
+  sandbox returns `NETWORK_MISMATCH`; with `max_sandboxes>1`, the requested
+  mode applies to the new sandbox and remains immutable for its lifetime.
 - `network: public` Sandbox Pods: **no ingress**; egress only DNS (CoreDNS in
   `kube-system`) and public IPv4 internet with `169.254.0.0/16`
   (metadata/link-local), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and
@@ -156,45 +158,74 @@ ephemeral (inside the sandbox Pod).
 
 ### Lifecycle and resource bounds
 
-- Single active sandbox slot per server instance.
+- Active sandboxes are tracked in a map keyed by `sandbox_id` and bounded by
+  `SANDBOX_MCP_MAX_SANDBOXES` (`--max-sandboxes`, default 1, range 1..=16).
+  Each sandbox keeps independent id, label, immutable network, adopted flag,
+  creation/idle/max-lifetime timers, remembered cwd, `last_exec`, background
+  job serialization, in-flight guards, and cancellation state. With
+  `max_sandboxes=1`, `sandbox_create` keeps the single-slot contract (returns
+  the existing sandbox with `created=false`; omitted network returns it; a
+  conflicting explicit network returns `NETWORK_MISMATCH`). With
+  `max_sandboxes>1`, `sandbox_create` always creates a new sandbox up to
+  capacity (`created=true`, new id) and returns `SANDBOX_LIMIT` at capacity
+  without evicting or reusing a live sandbox.
+- Selecting a sandbox: when exactly one sandbox is active, an omitted
+  `sandbox_id` targets it. When multiple sandboxes are active, tools that
+  accept `sandbox_id` return structured `AMBIGUOUS_SANDBOX` if it is omitted
+  (the message includes the active count and active ids hint); an explicit id
+  that is not active keeps existing not-found/idempotent behavior, and no
+  active sandbox yields `NO_ACTIVE_SANDBOX` for operations that require one.
+  `sandbox_list` is a read-only snapshot of all active sandboxes (`sandbox_id`,
+  label, network, adopted, creation/idle/max-lifetime timestamps, pod
+  existence/phase, and `last_exec`) sorted deterministically by creation time
+  and id; it never extends idle TTL.
 - Idle TTL (default 30 min) and hard maximum lifetime (default 4 h), with a
   background loop plus a check before every operation. In-flight operations
   pause idle expiry but not the max lifetime. `sandbox_extend` explicitly sets
   the idle deadline to `min(now + ttl_secs, max_lifetime_expires_at)` with
   `ttl_secs` bounded by `1..=idle_ttl_seconds`; it counts as activity and
   never extends the hard max lifetime. `sandbox_status` remains read-only.
-- `sandbox_reset` destroys the active sandbox (log reason `reset`) and creates
-  a fresh empty sandbox with the same label and network mode and a new
-  `sandbox_id`. It is wipe-only: `/workspace` is not snapshotted or restored
-  (future work). Destroy/create failures are structured errors; with no active
-  sandbox it returns `NO_ACTIVE_SANDBOX`.
+- `sandbox_reset` destroys the selected sandbox (log reason `reset`) and
+  creates a fresh empty sandbox with the same label and network mode and a new
+  `sandbox_id`; other active sandboxes are unaffected, and omitting
+  `sandbox_id` with multiple sandboxes active returns `AMBIGUOUS_SANDBOX`. It
+  is wipe-only: `/workspace` is not snapshotted or restored (future work).
+  Destroy/create failures are structured errors; with no active sandbox it
+  returns `NO_ACTIVE_SANDBOX`.
 - `sandbox_exec` timeout default 120 s, max 600 s. Remote commands run under
   GNU `timeout --kill-after=5s`; the host exec stream is dropped if the remote
   stream hangs. Fresh `bash -lc` shell per call; filesystem persists. Background
   jobs accept the same timeout bound (omitted means run until sandbox destroy),
-  are tracked under the concurrent job cap, and die with the sandbox.
+  are tracked per sandbox under the concurrent job cap, and die with that
+  sandbox.
 - Explicit `sandbox_destroy`, `sandbox_reset`, and graceful shutdown delete the
-  Pod; orphaned labeled Pods that do not match the active slot are removed by
-  the cleanup loop.
+  selected or all active Pods; orphaned labeled Pods that do not match any
+  active sandbox id are removed by the cleanup loop. Background cleanup and
+  idle/max-lifetime expiry apply per sandbox; `sandbox_mcp_active_sandboxes`
+  reflects the active count and per-sandbox metric labels are added and
+  removed as sandboxes are created, destroyed, or expired.
 - Startup re-adoption runs before `/readyz` is served. The server lists
   managed pods (`app.kubernetes.io/managed-by=sandbox-mcp`) in the sandbox
-  namespace and adopts the newest non-terminating Pending/Running pod
-  (single-slot capacity 1), preserving its original `sandbox_id`, user label,
-  and network mode (missing/invalid network label defaults to `public`). Hard
-  max lifetime stays anchored to the pod creation time; idle expiry resets to
-  `now + idle_ttl`; `last_exec` is null and remembered cwd resets until the
-  next exec. Older excess pods, expired pods, malformed labeled pods, and
-  non-Pending/Running pods are deleted as orphans; terminating pods are
-  ignored. Initial list failures retry with short backoff and then fail startup
-  closed (non-zero exit). Background orphan cleanup receives the adopted
-  sandbox id and does not delete it.
+  namespace and adopts up to `max_sandboxes` newest non-terminating
+  Pending/Running pods (newest by creation time first), preserving each
+  original `sandbox_id`, user label, and network mode (missing/invalid network
+  label defaults to `public`). Each hard max lifetime stays anchored to its pod
+  creation time; idle expiry resets to `now + idle_ttl`; `last_exec` is null
+  and remembered cwd resets until the next exec on that sandbox. Older excess
+  pods, expired pods, malformed labeled pods, and non-Pending/Running pods are
+  deleted as orphans; terminating pods are ignored. Initial list failures
+  retry with short backoff and then fail startup closed (non-zero exit).
+  Background orphan cleanup receives all adopted sandbox ids and does not
+  delete them.
 - `sandbox-mcp` itself runs non-root (uid 65532), read-only rootfs, dropped
   capabilities, seccomp `RuntimeDefault`, and a low priority class (`-100`,
   no preemption) applies to sandboxes so they cannot displace production.
 - The sandbox namespace is assumed to be dedicated to this single-replica
   server: re-adoption treats labeled pending/running pods there as its own and
   deletes older/excess or malformed labeled pods. Do not share the sandbox
-  namespace with another sandbox-mcp instance.
+  namespace with another sandbox-mcp instance. The sandbox ResourceQuota must
+  allow `max_sandboxes + 1` pods (one terminating headroom), with aggregate
+  CPU, memory, and ephemeral-storage scaled for that many sandboxes.
 
 ## Residual risks and non-goals
 
@@ -216,11 +247,13 @@ ephemeral (inside the sandbox Pod).
 - **Node sysctl tradeoff.** On Talos, the gVisor extension requires relaxing
   `user.max_user_namespaces` from the KSPP default `0` to a non-zero value (see
   `docs/talos-gvisor.md`). This weakens one host hardening default.
-- **Single-operator design.** One shared bearer token, one active sandbox slot,
-  in-memory state, and a single replica are intentional simplifications. It is
-  not hardened multi-tenant isolation, has no per-user quotas or per-conversation
-  sandbox keying, and scaling the Deployment horizontally can create more than
-  one active sandbox.
+- **Single-operator design.** One shared bearer token, an in-memory active
+  sandbox map bounded by `max_sandboxes` (default 1), and a single replica are
+  intentional simplifications. Raising `max_sandboxes` increases concurrency
+  and resource exposure up to the configured limit but does not add per-user
+  quotas, per-conversation sandbox keying, or multi-tenant isolation, and
+  scaling the Deployment horizontally can create more active sandboxes than
+  configured.
 - **Background jobs and env values.** Background commands and per-call env
   values are visible to sandbox processes and survive only inside the sandbox
   workspace; a detached job can continue consuming sandbox CPU/memory until its
@@ -238,9 +271,9 @@ ephemeral (inside the sandbox Pod).
   not-ready/unreachable tolerations; changing the RuntimeClass selector or the
   API server's default toleration seconds requires updating the policy.
 - **Availability.** Sandbox workloads share the node with other workloads;
-  limits, quota, low priority, and single-slot lifecycle bound but do not
-  eliminate resource contention (for example node disk pressure from
-  ephemeral-storage or node-level kernel CPU usage).
+  limits, quota, low priority, `max_sandboxes`, and per-sandbox lifecycle bound
+  but do not eliminate resource contention (for example node disk pressure
+  from ephemeral-storage or node-level kernel CPU usage).
 
 ## Deployment assumptions to preserve
 

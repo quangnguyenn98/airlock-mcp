@@ -261,6 +261,7 @@ pub(crate) mod tests_support {
             max_output_bytes: 262_144,
             max_file_bytes: 2 * 1024 * 1024,
             max_jobs: 8,
+            max_sandboxes: 1,
             limits: ResourceLimits::default(),
         };
         let metrics = Arc::new(Metrics::new().unwrap());

@@ -5,9 +5,12 @@ sandboxes on Kubernetes using [gVisor](https://gvisor.dev/).
 
 The project ships `sandbox-mcp`, a small Rust service in your cluster. It creates ephemeral
 `RuntimeClass: gvisor` Pods in a dedicated namespace, exposes a small MCP tool
-surface (`create`, `exec`, `upload`, `download`, `status`, `extend`, `reset`,
-`destroy`, `ls`, `jobs`, `kill`), and enforces lifecycle, resource, network,
-and file-transfer limits. Each sandbox has an immutable network mode: `public`
+surface (`create`, `exec`, `upload`, `download`, `status`, `list`, `extend`,
+`reset`, `destroy`, `ls`, `jobs`, `kill`), and enforces lifecycle, resource,
+network, and file-transfer limits. By default one sandbox is active at a time;
+`SANDBOX_MCP_MAX_SANDBOXES` (1..=16) enables concurrent sandboxes with
+per-sandbox lifecycle state and `sandbox_list` to enumerate them. Each sandbox
+has an immutable network mode: `public`
 (default; DNS plus public internet with private/metadata ranges blocked) or
 `none` (no egress at all, including DNS). `sandbox_reset` starts a fresh empty
 sandbox with the same label/network, `sandbox_extend` explicitly extends the
@@ -25,7 +28,7 @@ by any agent framework; any MCP Streamable HTTP client with bearer auth works.
 
 ## Status
 
-Early development (`v0.5.0`). APIs, manifests, and limits may still change.
+Early development (`v0.6.0`). APIs, manifests, and limits may still change.
 
 ## Design at a glance
 
@@ -33,10 +36,12 @@ Early development (`v0.5.0`). APIs, manifests, and limits may still change.
   backend in v1 and an in-memory fake backend for tests. Additional backends
   (for example an off-host microVM daemon) can be added without changing the
   MCP tool contract. See [docs/backends.md](docs/backends.md).
-- **Ephemeral by default**: one active sandbox slot per server instance, idle
-  TTL (default 30 min), hard maximum lifetime (default 4 h), explicit
-  `sandbox_destroy`, expiry-checked `sandbox_extend`, wipe-only `sandbox_reset`,
-  startup re-adoption of surviving labeled pods, and background/orphan cleanup.
+- **Ephemeral by default**: a bounded map of active sandboxes per server
+  instance (`--max-sandboxes` / `SANDBOX_MCP_MAX_SANDBOXES`, default 1, range
+  1..=16), per-sandbox idle TTL (default 30 min) and hard maximum lifetime
+  (default 4 h), explicit `sandbox_destroy`, expiry-checked `sandbox_extend`,
+  wipe-only `sandbox_reset`, `sandbox_list`, startup re-adoption of up to
+  `max_sandboxes` surviving labeled pods, and background/orphan cleanup.
 - **Per-sandbox network mode**: `network: "public"` (default) allows DNS and
   public internet while excluding private/metadata ranges; `network: "none"`
   blocks all ingress and egress including DNS. Immutable for the sandbox
@@ -172,6 +177,7 @@ table). Secrets are never passed as flags.
 | `--max-output-bytes` | `SANDBOX_MCP_MAX_OUTPUT_BYTES` | `262144` | Combined stdout+stderr cap (256 KiB) |
 | `--max-file-bytes` | `SANDBOX_MCP_MAX_FILE_BYTES` | `2097152` | Upload/download cap (default 2 MiB; up to 10 MiB) |
 | `--max-jobs` | `SANDBOX_MCP_MAX_JOBS` | `8` | Concurrent tracked background jobs per sandbox (1..=64) |
+| `--max-sandboxes` | `SANDBOX_MCP_MAX_SANDBOXES` | `1` | Maximum concurrently active sandboxes (1..=16); 1 keeps the single-slot create/reuse contract, >1 always creates new sandboxes up to capacity |
 | `--max-request-bytes` | `SANDBOX_MCP_MAX_REQUEST_BYTES` | `8388608` | MCP HTTP request body cap (fits base64 upload) |
 | `--create-timeout-secs` | `SANDBOX_MCP_CREATE_TIMEOUT_SECS` | `90` | Wait for sandbox Pod readiness |
 | `--cpu-request` / `--cpu-limit` | `SANDBOX_MCP_CPU_REQUEST` / `SANDBOX_MCP_CPU_LIMIT` | `100m` / `2` | Sandbox container resources |
@@ -196,22 +202,37 @@ HTTP endpoints:
 
 ## MCP tool contract
 
-Sandbox Pods have a single active slot per server instance. All tools accept an
-optional `sandbox_id`; when provided it must match the active sandbox id.
-Passing no `sandbox_id` operates on the active sandbox. Tool-level failures are
-returned as MCP `isError: true` results whose text is JSON:
-`{"error":{"code":"...","message":"..."}}`.
+The manager tracks active sandboxes in a map keyed by `sandbox_id`, bounded by
+`--max-sandboxes` (`SANDBOX_MCP_MAX_SANDBOXES`, default 1, up to 16). All tools
+except `sandbox_create` and `sandbox_list` accept an optional `sandbox_id`:
+
+- When exactly one sandbox is active, an omitted `sandbox_id` operates on it.
+  With `max_sandboxes=1`, this preserves the original single-slot contract
+  exactly.
+- When multiple sandboxes are active, omitting `sandbox_id` on a tool that
+  selects a sandbox returns `AMBIGUOUS_SANDBOX` (the message includes the active
+  count and active ids; use `sandbox_list` or pass an explicit `sandbox_id`).
+- When `sandbox_id` is provided and not active, tools return their structured
+  not-found behavior (`SANDBOX_NOT_FOUND` for exec/upload/download/ls/jobs/kill/
+  extend/reset, `exists: false` for `sandbox_status`, and idempotent
+  `existed: false, destroyed: false` for `sandbox_destroy`).
+- When no sandbox is active, tools requiring one return `NO_ACTIVE_SANDBOX`
+  (`sandbox_status` reports `exists: false` and `sandbox_destroy` is idempotent).
+
+Tool-level failures are returned as MCP `isError: true` results whose text is
+JSON: `{"error":{"code":"...","message":"..."}}`.
 
 | Tool | Arguments | Behavior |
 |---|---|---|
-| `sandbox_create` | `label?` (string), `network?` (`"public"` \| `"none"`) | Creates a sandbox if none is active, or returns the active one (`created: false`). `network` defaults to `public` for a new sandbox and is immutable for its lifetime; when a sandbox is active, omitting `network` returns it unchanged, passing the same mode returns it, and passing a different mode returns `NETWORK_MISMATCH`. Returns `sandbox_id`, `created`, `label`, `network`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`. |
+| `sandbox_create` | `label?` (string), `network?` (`"public"` \| `"none"`) | With default `max_sandboxes=1`, creates a sandbox if none is active or returns the active one (`created: false`): omitting `network` returns it unchanged, passing the same mode returns it, and a different explicit mode returns `NETWORK_MISMATCH`. With `max_sandboxes>1`, always creates a new sandbox (`created: true`, new `sandbox_id`) up to capacity with its own immutable `label`/`network` (`network` defaults to `public` per create); at capacity returns `SANDBOX_LIMIT` (no eviction or reuse). Returns `sandbox_id`, `created`, `label`, `network`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`. |
 | `sandbox_exec` | `sandbox_id?`, `command`, `cwd?`, `timeout?`, `env?`, `background?` | Runs `bash -lc <command>` in a fresh shell (filesystem persists). `cwd` defaults to the sandbox's remembered cwd (initially `/workspace`); relative paths resolve against it, absolute paths must stay under `/workspace`, and a successful exec with explicit `cwd` updates the remembered value. `env` adds per-call variables (max 64 vars / 32 KiB total; names match `[A-Za-z_][A-Za-z0-9_]*`; values cannot contain NUL; `HOME`, `TMPDIR`, and `PATH` are reserved and rejected with `INVALID_ARGUMENTS`). Output is capped at 256 KiB combined (stdout+stderr) with a truncation marker; when truncated, the full combined output is saved at `/workspace/.airlock/exec/<exec_id>.log` and returned as relative `log_path`. Default timeout 120 s, max 600 s; timed-out commands are killed. Returns `sandbox_id`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, `truncated`, `stdout_bytes`, `stderr_bytes`, and `log_path` only when truncated. With `background: true`, starts a detached `bash -lc <command>` job (same `cwd`/`env`; omitted `timeout` runs until the sandbox is destroyed) and returns `sandbox_id`, `background: true`, `job_id`, `pid`, `log_path` (`/workspace/.airlock/jobs/<job_id>.log`), `command_preview`, `started_at`, and `timeout_seconds`. |
 | `sandbox_upload` | `sandbox_id?`, `path`, `content`, `encoding?` | Writes a file under `/workspace`. `path` is relative to `/workspace`; absolute paths, `.`/`..`, empty components, symlink escapes, and non-regular targets are rejected. `encoding` is `text` (default) or `base64`. Default max 2 MiB per file (configurable up to 10 MiB); parent directories are created safely. Returns `sandbox_id`, `path`, `size_bytes`, `encoding`. |
 | `sandbox_download` | `sandbox_id?`, `path`, `offset?`, `length?` | Reads a file under `/workspace` (same path limits and symlink rejection). `offset` defaults to 0; `length` is `1..=max_file_bytes` and defaults to reading up to `max_file_bytes` from `offset`. Slices up to the per-call cap are allowed even when the total file is larger; a full download with no `offset`/`length` keeps the `FILE_TOO_LARGE` total-file cap. Offset past the file returns `OUT_OF_RANGE`; offset equal to the file size returns an empty slice. Responses include `offset`, `length`, `total_bytes`, and `eof`. Text files return JSON: `sandbox_id`, `path`, `size_bytes`, `encoding: "text"`, `content`, `offset`, `length`, `total_bytes`, `eof`. Binary files return a metadata text block (`sandbox_id`, `path`, `size_bytes`, `encoding: "base64"`, `mime_type`, `resource_uri`, `offset`, `length`, `total_bytes`, `eof`) plus an MCP embedded resource blob (`type: "resource"`) carrying the returned slice so clients that materialize embedded resources can save it as an attachment without base64 entering the model context. The resource URI stays `sandbox://<sandbox_id>/<path>`. |
-| `sandbox_status` | `sandbox_id?` | Read-only. Reports `exists`, pod `phase`, `message`, `label`, `network`, `adopted` (true when re-adopted after a server restart), `created_at`, `idle_seconds`, `idle_ttl_seconds`, idle/max expiry timestamps, `limits`, and `last_exec` (bounded command preview, exit code, duration, timeout, truncation, outcome; null after re-adoption until the next exec). If the Pod disappeared, reports `exists: false` and clears the slot. |
+| `sandbox_status` | `sandbox_id?` | Read-only. Reports `exists`, pod `phase`, `message`, `label`, `network`, `adopted` (true when re-adopted after a server restart), `created_at`, `idle_seconds`, `idle_ttl_seconds`, idle/max expiry timestamps, `limits`, and `last_exec` (bounded command preview, exit code, duration, timeout, truncation, outcome; null after re-adoption until the next exec). Omit `sandbox_id` when one sandbox is active; with multiple active sandboxes it returns `AMBIGUOUS_SANDBOX`. If the Pod disappeared, reports `exists: false` and clears that active entry. |
+| `sandbox_list` | none | Read-only snapshot of all active sandboxes sorted by `created_at` then `sandbox_id`; works with zero, one, or many and never extends idle TTL. Returns `count`, `max_sandboxes`, and `sandboxes` with `sandbox_id`, `label`, `network`, `adopted`, `created_at`, `idle_seconds`, `idle_ttl_seconds`, `idle_expires_at`, `max_lifetime_seconds`, `max_lifetime_expires_at`, `exists`, `phase`, `message`, and `last_exec` summary when present. |
 | `sandbox_extend` | `sandbox_id?`, `ttl_secs?` | Explicitly extends the idle TTL and counts as activity without changing the hard max lifetime or workspace. `ttl_secs` defaults to `idle_ttl_seconds` and must be `1..=idle_ttl_seconds` (zero or larger returns `INVALID_ARGUMENTS`); rejected with `SANDBOX_EXPIRED` at/after the max lifetime. Sets `idle_expires_at = min(now + ttl_secs, max_lifetime_expires_at)` and returns `sandbox_id`, `ttl_seconds`, `idle_expires_at`, and `max_lifetime_expires_at`. |
-| `sandbox_reset` | `sandbox_id?` | Destructive wipe-only reset: destroys the active sandbox (explicit reset reason) and creates a fresh empty sandbox with the same `label` and `network`, returning a **new** `sandbox_id` and create-style output (`created: true`, including `network`). `/workspace` is not restored or snapshotted (future work). Returns `NO_ACTIVE_SANDBOX` when no sandbox is active; destroy/create failures are structured errors. |
-| `sandbox_destroy` | `sandbox_id?` | Deletes the sandbox Pod and all processes, background jobs, and files immediately. Idempotent: returns `existed: false, destroyed: false` when nothing matches. |
+| `sandbox_reset` | `sandbox_id?` | Destructive wipe-only reset: destroys the selected sandbox (explicit reset reason) and creates a fresh empty sandbox with the same `label` and `network`, returning a **new** `sandbox_id` and create-style output (`created: true`, including `network`). With multiple active sandboxes pass `sandbox_id` or it returns `AMBIGUOUS_SANDBOX`; other sandboxes are unaffected. `/workspace` is not restored or snapshotted (future work). Returns `NO_ACTIVE_SANDBOX` when no sandbox is active; destroy/create failures are structured errors. |
+| `sandbox_destroy` | `sandbox_id?` | Deletes the selected sandbox Pod and all processes, background jobs, and files immediately; other active sandboxes are unaffected. With multiple active sandboxes omitting `sandbox_id` returns `AMBIGUOUS_SANDBOX`. Idempotent: returns `existed: false, destroyed: false` when nothing matches. |
 | `sandbox_ls` | `sandbox_id?`, `path?`, `long?` | Lists a directory under `/workspace` (default workspace root). Paths are relative to `/workspace`; absolute paths, traversal, and symlink escapes are rejected. Returns up to 1000 entries with `name` and `type` (`file`, `dir`, `symlink`, `other`) plus `truncated`; `long: true` adds `size`, `mode`, and `mtime`. Recorded jobs live under `.airlock/jobs/` and exec truncation logs under `.airlock/exec/`. |
 | `sandbox_jobs` | `sandbox_id?` | Lists persisted background jobs with `job_id`, `pid`, `status` (`running` or `exited`), `exit_code` when finished, `log_path`, bounded `command_preview`, `started_at`, and `timeout_seconds`. Polling counts as sandbox activity. |
 | `sandbox_kill` | `sandbox_id?`, `job_id` | Terminates a background job's process group (TERM then KILL). Idempotent: an already-exited job returns a clean result with `killed: false`, and a missing job returns structured `JOB_NOT_FOUND`. |
@@ -235,26 +256,31 @@ Execution details:
   components from `/workspace` using `O_NOFOLLOW` + directory file descriptors,
   so symlinks created by sandbox code cannot escape the workspace. Download
   slicing stats then reads only the requested byte range.
-- Idle TTL resets on tool activity; `sandbox_extend` resets it to the requested
-  `ttl_secs` from now (capped by the hard max lifetime). In-flight operations
-  prevent idle expiry but never extend the hard maximum lifetime. A background
-  loop destroys expired sandboxes and deletes orphaned labeled Pods that do not
-  match the active slot.
+- State is tracked per sandbox: id, label, immutable network, adopted flag,
+  creation/idle/max-lifetime timers, remembered cwd, `last_exec`, background-job
+  serialization, in-flight guards, and a cancellation token. Idle TTL resets on
+  tool activity for the selected sandbox; `sandbox_extend` resets it to the
+  requested `ttl_secs` from now (capped by the hard max lifetime).
+  In-flight operations prevent idle expiry but never extend the hard maximum
+  lifetime. A background loop destroys expired sandboxes and deletes orphaned
+  labeled Pods that do not match any active sandbox id.
 - On startup, before `/readyz`, the manager lists managed pods in the sandbox
-  namespace and re-adopts the newest non-terminating Pending/Running pod
-  (single-slot capacity 1), preserving its `sandbox_id`, user label, and
-  network mode. Hard max lifetime stays anchored to the pod creation time;
-  idle expiry resets to `now + idle_ttl`; remembered cwd resets and `last_exec`
-  is null until the next exec. Older excess pods, expired pods, malformed
-  labeled pods, and non-Pending/Running pods are deleted as orphans; terminating
-  pods are ignored. Initial list failures retry with short backoff and then
-  fail startup closed (non-zero exit). Adopted pods missing or carrying an
-  invalid `sandbox-mcp.io/network` label default to `public`.
+  namespace and re-adopts up to `max_sandboxes` newest non-terminating
+  Pending/Running pods (newest first), preserving each `sandbox_id`, user
+  label, and network mode. Each hard max lifetime stays anchored to its pod
+  creation time; idle expiry resets to `now + idle_ttl`; remembered cwd resets
+  and `last_exec` is null until the next exec on that sandbox. Older excess
+  pods, expired pods, malformed labeled pods, and non-Pending/Running pods are
+  deleted as orphans; terminating pods are ignored. Initial list failures retry
+  with short backoff and then fail startup closed (non-zero exit). Adopted pods
+  missing or carrying an invalid `sandbox-mcp.io/network` label default to
+  `public`.
 - `sandbox_destroy`, `sandbox_reset`, and shutdown do not wait for long-running
   exec calls or background jobs; the Pod is deleted and exec streams are
   cancelled, killing all jobs and processes with it.
 
-Limits at a glance: 1 active sandbox; 2 CPU / 2 GiB RAM; 4 GiB `/workspace`,
+Limits at a glance: up to `max_sandboxes` active sandboxes (default 1, max 16);
+2 CPU / 2 GiB RAM per sandbox; 4 GiB `/workspace`,
 1 GiB `/tmp`, ~6 GiB ephemeral-storage; exec 120 s default / 600 s max; output
 256 KiB returned (full log inside sandbox when truncated); files 2 MiB default
 (configurable up to 10 MiB) per call; up to 8 concurrent background jobs per
@@ -268,7 +294,8 @@ Structured JSON logs go to stdout. Events include `sandbox_created`,
 `sandbox_exec`, `sandbox_exec_error`, `sandbox_upload`, `sandbox_download`,
 `sandbox_expired`, `sandbox_extend`, `sandbox_orphans_cleaned`,
 `sandbox_adopt_list`, `sandbox_adopted`, `sandbox_adopt_complete`,
-`sandbox_adopt_*_deleted`, `sandbox_exec_background`,
+`sandbox_adopt_*_deleted`, `sandbox_list`, `sandbox_limit_reached`,
+`sandbox_exec_background`,
 `sandbox_exec_background_error`, `sandbox_jobs`, `sandbox_kill`, `sandbox_ls`,
 `auth_failed`. Exec logs record a bounded single-line command preview, exit
 code, duration, timeout/truncation flags, output byte counts, and the log path
@@ -319,9 +346,12 @@ multi-tenant sandbox service.
   the token can run commands in the sandbox, so restrict client pods with the
   NetworkPolicy label and keep the token in a Secret.
 - The server is a single-replica design with in-memory sandbox state. Do not
-  scale it to multiple replicas. On restart, the newest surviving managed pod
-  is re-adopted and excess pods are deleted; this assumes the configured
-  sandbox namespace is dedicated to this server.
+  scale it to multiple replicas. On restart, up to `max_sandboxes` newest
+  surviving managed pods are re-adopted and older excess pods are deleted;
+  this assumes the configured sandbox namespace is dedicated to this server.
+  Raise `SANDBOX_MCP_MAX_SANDBOXES` together with the sandbox Pod quota
+  (`pods = max_sandboxes + 1` for terminating headroom) and aggregate
+  CPU/memory/ephemeral-storage quota.
 - Do not place secrets in a sandbox; treat all code and files inside it as
   untrusted. Per-call `env` values and background job logs/metadata stay inside
   the sandbox workspace and are not written to server logs, but they are
@@ -366,6 +396,10 @@ test`; review and run them manually against a test cluster:
 - `tests/smoke/re-adopt.sh` creates a sandbox, restarts the `sandbox-mcp`
   Deployment, re-initializes the MCP session, and verifies the same sandbox id
   is re-adopted and still usable.
+- `tests/smoke/multi-sandbox.sh` runs against a server with
+  `SANDBOX_MCP_MAX_SANDBOXES>=2` and verifies multiple sandbox ids,
+  `sandbox_list`, `AMBIGUOUS_SANDBOX` for omitted ids, explicit-id exec, partial
+  destroy, and `SANDBOX_LIMIT` at capacity.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 

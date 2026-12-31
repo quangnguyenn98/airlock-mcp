@@ -5,8 +5,9 @@
 //!
 //! * [`backend`] — the `SandboxBackend` trait plus the Kubernetes gVisor and
 //!   in-memory fake implementations.
-//! * [`manager`] — single-slot lifecycle, idle/max TTLs, concurrency control,
-//!   output/file limits, structured logging, and metrics.
+//! * [`manager`] — bounded active-sandbox map (default single-slot, up to 16),
+//!   per-sandbox idle/max TTLs, concurrency control, output/file limits,
+//!   structured logging, and metrics.
 //! * [`mcp`] — the MCP tool surface (`sandbox_create`, `sandbox_exec`, ...)
 //!   implemented with the official `rmcp` SDK.
 //! * [`server`] — axum wiring: bearer-authenticated `/mcp`, health endpoints,

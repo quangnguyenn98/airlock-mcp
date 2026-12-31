@@ -134,6 +134,10 @@ pub struct Config {
     #[arg(long, env = "SANDBOX_MCP_MAX_JOBS", default_value_t = 8)]
     pub max_jobs: usize,
 
+    /// Maximum number of concurrently active sandboxes (1..=16).
+    #[arg(long, env = "SANDBOX_MCP_MAX_SANDBOXES", default_value_t = 1)]
+    pub max_sandboxes: usize,
+
     /// Maximum MCP HTTP request body size (must fit a base64 upload).
     #[arg(
         long,
@@ -264,6 +268,9 @@ impl Config {
         }
         if !(1..=64).contains(&self.max_jobs) {
             return err("max jobs must be between 1 and 64".into());
+        }
+        if !(1..=16).contains(&self.max_sandboxes) {
+            return err("max sandboxes must be between 1 and 16".into());
         }
         let min_request = self.max_file_bytes.div_ceil(3) * 4 + 4096;
         if self.max_request_bytes < min_request {
@@ -422,6 +429,7 @@ mod tests {
         assert_eq!(config.max_output_bytes, 262_144);
         assert_eq!(config.max_file_bytes, 2 * 1024 * 1024);
         assert_eq!(config.max_jobs, 8);
+        assert_eq!(config.max_sandboxes, 1);
         assert_eq!(config.sandbox_namespace, "sandbox-workloads");
         assert_eq!(
             config.sandbox_image,
@@ -473,6 +481,23 @@ mod tests {
         assert!(c.validate().is_ok());
         c.max_jobs = 65;
         assert!(c.validate().is_err());
+
+        let mut c = config();
+        c.max_sandboxes = 0;
+        assert!(c.validate().is_err());
+        c.max_sandboxes = 1;
+        assert!(c.validate().is_ok());
+        c.max_sandboxes = 16;
+        assert!(c.validate().is_ok());
+        c.max_sandboxes = 17;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn max_sandboxes_flag_parses() {
+        let config = Config::parse_from(["sandbox-mcp", "--max-sandboxes", "4"]);
+        config.validate().expect("max_sandboxes=4 is valid");
+        assert_eq!(config.max_sandboxes, 4);
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub trait SandboxBackend: Send + Sync {
     async fn destroy(&self, sandbox_id: &str) -> Result<bool, BackendError>;
     async fn list_existing(&self) -> Result<Vec<ExistingSandbox>, BackendError>;
     async fn delete_existing(&self, sandbox: &ExistingSandbox) -> Result<bool, BackendError>;
-    async fn cleanup_orphans(&self, active_sandbox_id: Option<&str>) -> Result<Vec<String>, BackendError>;
+    async fn cleanup_orphans(&self, active_sandbox_ids: &[String]) -> Result<Vec<String>, BackendError>;
 }
 ```
 
@@ -67,12 +67,13 @@ Contract notes:
   for `sandbox_id`/`created_at` so the manager can delete them as orphans with
   `delete_existing`. `delete_existing` deletes by the backend's own identity
   (pod name in Kubernetes).
-- `cleanup_orphans` removes managed sandboxes other than `active_sandbox_id`
-  (crash recovery). It is called periodically and on startup, and must not
-  delete a sandbox adopted at startup.
+- `cleanup_orphans` removes managed sandboxes whose ids are not in
+  `active_sandbox_ids` (crash recovery). It is called periodically and on
+  startup, and must not delete any active or adopted sandbox.
 - Errors are typed (`NotFound`, `NotRunning`, `FileNotFound`, `PathEscape`,
   `FileTooLarge`, `Timeout`, `Invalid`, `Kubernetes`, `Internal`); the manager
-  maps them to stable structured tool error codes and clears a dead slot.
+  maps them to stable structured tool error codes and clears the dead sandbox's
+  entry from the active map.
 
 ## Kubernetes gVisor backend (v1)
 
@@ -131,14 +132,35 @@ Contract notes:
   group (`os.killpg`) and is idempotent.
 - `destroy` deletes the deterministic Pod with grace period 0. `status` gets
   the Pod and maps 404 to `exists: false`. `cleanup_orphans` lists Pods labeled
-  `app.kubernetes.io/managed-by=sandbox-mcp` and deletes any not matching the
-  active id, skipping already-terminating Pods. `list_existing` lists the same
+  `app.kubernetes.io/managed-by=sandbox-mcp` and deletes any not matching an
+  active sandbox id, skipping already-terminating Pods. `list_existing` lists the same
   labeled Pods and parses the sandbox id, user-label annotation, network label
   (missing/invalid defaults to `public`), creation timestamp, phase, and
   deletion timestamp for startup re-adoption; `delete_existing` deletes by Pod
   name so malformed labeled Pods can be removed as orphans.
 - RBAC needs only `pods` get/list/watch/create/delete, `pods/exec`
   create/get, and `pods/log` get in the sandbox namespace.
+
+## Manager concurrency model
+
+The manager owns a bounded map of active sandboxes keyed by `sandbox_id`
+(`SANDBOX_MCP_MAX_SANDBOXES`, default 1, range 1..=16). Each entry keeps its
+own label, immutable network mode, adopted flag, creation/idle/max-lifetime
+timers, remembered cwd, `last_exec`, background-job serialization, in-flight
+guard, and cancellation token. Global create/reset transitions and orphan
+cleanup hold the manager lock across backend calls so capacity checks,
+re-adoption, and orphan deletion cannot race with concurrent creates.
+
+- With `max_sandboxes=1`, `create` returns the existing active sandbox and
+  preserves `NETWORK_MISMATCH` behavior.
+- With `max_sandboxes>1`, `create` always creates a new sandbox up to capacity
+  and returns `SANDBOX_LIMIT` when full. Tools with optional `sandbox_id`
+  return `AMBIGUOUS_SANDBOX` when multiple sandboxes are active and the id is
+  omitted; `sandbox_list` enumerates active sandboxes without mutating state.
+- Startup re-adoption calls `list_existing` and adopts the newest
+  Pending/Running non-terminating pods up to `max_sandboxes`, preserving each
+  id/label/network and anchoring each hard lifetime to its pod creation time.
+  `cleanup_orphans` receives every active id so none of them can be deleted.
 
 ## Fake backend (tests and local development)
 
@@ -175,7 +197,7 @@ distribution, metadata service exposure, and operator trust).
 
 1. Implement `SandboxBackend` in `src/backend/<name>.rs`.
 2. Map errors to `BackendError` variants so the manager can produce structured
-   tool errors and clear dead slots.
+   tool errors and clear dead sandbox entries.
 3. Add a `BackendKind` value in `src/config.rs` and wire construction in
    `src/main.rs`.
 4. Add unit tests using deterministic mocks; keep cluster-dependent portions

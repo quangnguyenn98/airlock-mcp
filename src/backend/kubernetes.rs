@@ -1166,7 +1166,7 @@ impl SandboxBackend for KubernetesGvisorBackend {
 
     async fn cleanup_orphans(
         &self,
-        active_sandbox_id: Option<&str>,
+        active_sandbox_ids: &[String],
     ) -> Result<Vec<String>, BackendError> {
         let selector = format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}");
         let pods = self
@@ -1182,7 +1182,7 @@ impl SandboxBackend for KubernetesGvisorBackend {
                 .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
                 .cloned();
             let Some(id) = id else { continue };
-            if Some(id.as_str()) == active_sandbox_id {
+            if active_sandbox_ids.iter().any(|active| active == &id) {
                 continue;
             }
             // Already terminating pods will disappear on their own; avoid

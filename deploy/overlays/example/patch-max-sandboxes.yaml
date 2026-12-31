@@ -1,0 +1,28 @@
+# Optional multi-sandbox example (max_sandboxes=4). Add this file to the
+# `patches` list in kustomization.yaml when you want more than one active
+# sandbox. Keep the ResourceQuota aligned with the capacity formula:
+#   pods = max_sandboxes + 1 (terminating headroom)
+#   CPU/memory/ephemeral-storage = (max_sandboxes + 1) * per-sandbox limit
+# Change N and the values below together if you choose a different capacity.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-mcp-config
+  namespace: sandbox-mcp
+data:
+  SANDBOX_MCP_MAX_SANDBOXES: "4"
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: sandbox-workloads
+  namespace: sandbox-workloads
+spec:
+  hard:
+    pods: "5"
+    requests.cpu: "10"
+    requests.memory: 10Gi
+    limits.cpu: "10"
+    limits.memory: 10Gi
+    requests.ephemeral-storage: 30Gi
+    limits.ephemeral-storage: 30Gi

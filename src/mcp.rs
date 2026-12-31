@@ -1,8 +1,9 @@
 //! MCP tool surface implemented with `rmcp`.
 //!
-//! Eleven tools are exposed: `sandbox_create`, `sandbox_exec`, `sandbox_upload`,
-//! `sandbox_download`, `sandbox_status`, `sandbox_extend`, `sandbox_reset`,
-//! `sandbox_destroy`, `sandbox_ls`, `sandbox_jobs`, and `sandbox_kill`.
+//! Twelve tools are exposed: `sandbox_create`, `sandbox_exec`, `sandbox_upload`,
+//! `sandbox_download`, `sandbox_status`, `sandbox_list`, `sandbox_extend`,
+//! `sandbox_reset`, `sandbox_destroy`, `sandbox_ls`, `sandbox_jobs`, and
+//! `sandbox_kill`.
 //! Inputs are described with JSON Schema
 //! generated from `serde`/`schemars` types. Tool errors are returned as
 //! `isError: true` results with structured JSON so the model can see and
@@ -33,6 +34,7 @@ pub const TOOL_EXEC: &str = "sandbox_exec";
 pub const TOOL_UPLOAD: &str = "sandbox_upload";
 pub const TOOL_DOWNLOAD: &str = "sandbox_download";
 pub const TOOL_STATUS: &str = "sandbox_status";
+pub const TOOL_LIST: &str = "sandbox_list";
 pub const TOOL_EXTEND: &str = "sandbox_extend";
 pub const TOOL_RESET: &str = "sandbox_reset";
 pub const TOOL_DESTROY: &str = "sandbox_destroy";
@@ -41,21 +43,26 @@ pub const TOOL_JOBS: &str = "sandbox_jobs";
 pub const TOOL_KILL: &str = "sandbox_kill";
 
 const INSTRUCTIONS: &str = "Tools for running untrusted code in an isolated gVisor sandbox on Kubernetes. \
-Call sandbox_create before sandbox_exec/upload/download/ls/jobs/kill. Only one sandbox is active at a \
-time; pass sandbox_id when you have one, otherwise the active sandbox is used. Files live under /workspace \
-and persist across calls until the sandbox is destroyed or its idle/max lifetime expires; sandbox_reset \
-destroys the current sandbox and starts a fresh empty one with the same label and network mode (no \
-workspace restore). sandbox_create accepts network='public' (default: DNS plus public internet, private \
-and metadata ranges blocked) or network='none' (no egress at all, including DNS); the mode is immutable \
-for the sandbox lifetime and a conflicting create returns NETWORK_MISMATCH. sandbox_extend explicitly \
-extends the idle TTL (bounded by idle_ttl_seconds and the hard max lifetime). Commands run as root inside \
-the sandbox, but the sandbox has no credentials, no host mounts, and no access to private cluster \
-networks; do not place secrets in it. sandbox_exec accepts per-call env vars (not HOME/TMPDIR/PATH), \
-remembers the last explicit cwd per sandbox, and can run detached background jobs (sandbox_jobs lists them, \
-sandbox_kill terminates them; jobs do not keep the sandbox alive and die with it). Truncated exec output \
-returns a log_path under the workspace; sandbox_download supports offset/length slices; sandbox_ls lists \
-workspace directories. Binary files downloaded with sandbox_download return an MCP embedded resource blob \
-so clients can materialize them as attachments without base64 entering the model context.";
+Call sandbox_create before sandbox_exec/upload/download/ls/jobs/kill. Active sandboxes are tracked in a \
+bounded map (max_sandboxes, default 1, up to 16); sandbox_list returns them. When exactly one sandbox is \
+active, an omitted sandbox_id targets it; when multiple are active you must pass sandbox_id (omitting it \
+returns AMBIGUOUS_SANDBOX with the active count and ids), and when none is active those tools return \
+NO_ACTIVE_SANDBOX. With max_sandboxes=1 sandbox_create returns the existing active sandbox (created=false); \
+with max_sandboxes>1 each create makes a new sandbox up to capacity and returns SANDBOX_LIMIT when full. \
+Files live under /workspace and persist per sandbox until it is destroyed or its idle/max lifetime \
+expires; sandbox_reset destroys the selected sandbox and starts a fresh empty one with the same label and \
+network mode (no workspace restore). sandbox_create accepts network='public' (default for each new sandbox: \
+DNS plus public internet, private and metadata ranges blocked) or network='none' (no egress at all, \
+including DNS); the mode is immutable for that sandbox lifetime, and with max_sandboxes=1 a conflicting \
+create returns NETWORK_MISMATCH. sandbox_extend explicitly extends the selected sandbox's idle TTL (bounded \
+by idle_ttl_seconds and its hard max lifetime). Commands run as root inside the sandbox, but the sandbox has \
+no credentials, no host mounts, and no access to private cluster networks; do not place secrets in it. \
+sandbox_exec accepts per-call env vars (not HOME/TMPDIR/PATH), remembers the last explicit cwd per sandbox, \
+and can run detached background jobs (sandbox_jobs lists them, sandbox_kill terminates them; jobs do not \
+keep the sandbox alive and die with it). Truncated exec output returns a log_path under the workspace; \
+sandbox_download supports offset/length slices; sandbox_ls lists workspace directories. Binary files \
+downloaded with sandbox_download return an MCP embedded resource blob so clients can materialize them as \
+attachments without base64 entering the model context.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -64,17 +71,20 @@ struct CreateArgs {
     label: Option<String>,
     /// Network mode: `public` (default for a new sandbox; DNS plus public
     /// internet with private/metadata ranges blocked) or `none` (no egress at
-    /// all, including DNS). Immutable for the sandbox lifetime. When a sandbox
-    /// is already active, omit this to return it unchanged or pass the same
-    /// mode; a different mode returns `NETWORK_MISMATCH`.
+    /// all, including DNS). Immutable for that sandbox lifetime. With
+    /// `max_sandboxes=1`, when a sandbox is already active omit this to return
+    /// it unchanged or pass the same mode; a different mode returns
+    /// `NETWORK_MISMATCH`. With `max_sandboxes>1` this applies to the new
+    /// sandbox.
     network: Option<NetworkMode>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ExecArgs {
-    /// Sandbox to use. Optional when a single sandbox is active; if provided
-    /// it must match the active sandbox id.
+    /// Sandbox to use. Optional when exactly one sandbox is active; required
+    /// when multiple sandboxes are active (omitting it returns
+    /// `AMBIGUOUS_SANDBOX`). If provided it must be an active sandbox id.
     sandbox_id: Option<String>,
     /// Shell command executed as `bash -lc <command>` in a fresh shell.
     command: String,
@@ -127,7 +137,7 @@ impl schemars::JsonSchema for UploadEncoding {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct UploadArgs {
-    /// Sandbox to use. Optional when a single sandbox is active.
+    /// Sandbox to use. Optional when exactly one sandbox is active; required when multiple are active.
     sandbox_id: Option<String>,
     /// Destination path relative to `/workspace`. Absolute paths, `.`/`..`,
     /// empty components, and symlink escapes are rejected.
@@ -142,7 +152,7 @@ struct UploadArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DownloadArgs {
-    /// Sandbox to use. Optional when a single sandbox is active.
+    /// Sandbox to use. Optional when exactly one sandbox is active; required when multiple are active.
     sandbox_id: Option<String>,
     /// File path relative to `/workspace`. Symlink escapes are rejected.
     path: String,
@@ -158,7 +168,7 @@ struct DownloadArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LsArgs {
-    /// Sandbox to use. Optional when a single sandbox is active.
+    /// Sandbox to use. Optional when exactly one sandbox is active; required when multiple are active.
     sandbox_id: Option<String>,
     /// Directory path relative to `/workspace` (default workspace root).
     /// Absolute paths, traversal, and symlink escapes are rejected.
@@ -171,14 +181,14 @@ struct LsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct JobsArgs {
-    /// Sandbox to use. Optional when a single sandbox is active.
+    /// Sandbox to use. Optional when exactly one sandbox is active; required when multiple are active.
     sandbox_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct KillArgs {
-    /// Sandbox to use. Optional when a single sandbox is active.
+    /// Sandbox to use. Optional when exactly one sandbox is active; required when multiple are active.
     sandbox_id: Option<String>,
     /// Background job id returned by `sandbox_exec` with background=true.
     job_id: String,
@@ -187,15 +197,21 @@ struct KillArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StatusArgs {
-    /// Sandbox to inspect. Optional; if provided it must match the active
-    /// sandbox id (otherwise the result reports `exists: false`).
+    /// Sandbox to inspect. Optional when exactly one sandbox is active;
+    /// required when multiple are active (omitting it returns
+    /// `AMBIGUOUS_SANDBOX`). If provided and not active the result reports
+    /// `exists: false`.
     sandbox_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ListArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ExtendArgs {
-    /// Sandbox to extend. Optional when a single sandbox is active.
+    /// Sandbox to extend. Optional when exactly one sandbox is active; required when multiple are active.
     sandbox_id: Option<String>,
     /// Idle TTL in seconds to set from now. Defaults to `idle_ttl_seconds` and
     /// must be `1..=idle_ttl_seconds`; the effective expiry is capped by the
@@ -206,15 +222,17 @@ struct ExtendArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ResetArgs {
-    /// Sandbox to reset. Optional when a single sandbox is active.
+    /// Sandbox to reset. Optional when exactly one sandbox is active; required when multiple are active.
     sandbox_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DestroyArgs {
-    /// Sandbox to destroy. Optional; if provided it must match the active
-    /// sandbox id. Destroying a missing sandbox is idempotent.
+    /// Sandbox to destroy. Optional when exactly one sandbox is active;
+    /// required when multiple are active (omitting it returns
+    /// `AMBIGUOUS_SANDBOX`). If provided and not active the result reports
+    /// existed=false; destroying a missing sandbox is idempotent.
     sandbox_id: Option<String>,
 }
 
@@ -275,16 +293,20 @@ impl McpHandler {
         let ls_schema = schema_for_input::<LsArgs>().expect("ls schema");
         let jobs_schema = schema_for_input::<JobsArgs>().expect("jobs schema");
         let kill_schema = schema_for_input::<KillArgs>().expect("kill schema");
+        let list_schema = schema_for_input::<ListArgs>().expect("list schema");
+        let max_sandboxes = config.max_sandboxes;
 
         vec![
             Tool::new(
                 TOOL_CREATE,
                 format!(
                     "Create or return the active isolated gVisor sandbox for running untrusted code. \
-Only one sandbox can be active at a time: if one already exists it is returned with created=false when \
-network is omitted or matches; a different explicit network returns NETWORK_MISMATCH. network is \
-'public' (default for a new sandbox: DNS plus public internet, private/metadata ranges blocked) or \
-'none' (no egress at all, including DNS), immutable for the sandbox lifetime. Limits: {} CPU, {} memory, \
+When max_sandboxes is 1 (the default), only one sandbox can be active: an existing sandbox is returned \
+with created=false when network is omitted or matches; a different explicit network returns \
+NETWORK_MISMATCH. When max_sandboxes is greater than 1 (configured maximum: {max_sandboxes}), each call \
+creates a new sandbox up to capacity and returns SANDBOX_LIMIT when full (no eviction or reuse). network \
+is 'public' (default for a new sandbox: DNS plus public internet, private/metadata ranges blocked) or \
+'none' (no egress at all, including DNS), immutable for that sandbox lifetime. Limits: {} CPU, {} memory, \
 /workspace {} (emptyDir), /tmp {}; idle TTL {} minutes; max lifetime {} hours. The sandbox starts empty \
 and is destroyed automatically on expiry or via sandbox_destroy/sandbox_reset.",
                     limits.cpu_limit,
@@ -347,8 +369,10 @@ as an attachment."
                 TOOL_STATUS,
                 "Report whether a sandbox exists, its pod phase, label, network mode, whether it was \
 re-adopted after a server restart, creation time, idle/max lifetime deadlines, resource limits, and the \
-most recent exec summary (bounded command preview, exit code, duration, timeout, truncation). Read-only: \
-use sandbox_extend to extend the idle TTL."
+most recent exec summary (bounded command preview, exit code, duration, timeout, truncation). Optional \
+sandbox_id when one sandbox is active; with multiple active sandboxes pass sandbox_id or the call returns \
+AMBIGUOUS_SANDBOX. Read-only: use sandbox_list to inspect all sandboxes and sandbox_extend to extend the \
+idle TTL."
                     .to_owned(),
                 status_schema,
             )
@@ -356,29 +380,35 @@ use sandbox_extend to extend the idle TTL."
             Tool::new(
                 TOOL_EXTEND,
                 format!(
-                    "Explicitly extend the active sandbox's idle TTL without changing the hard max lifetime \
-or workspace contents. ttl_secs defaults to idle_ttl_seconds ({idle_minutes} minutes) and must be in \
-1..={idle_ttl_seconds}; larger or zero values return INVALID_ARGUMENTS. Rejected if the sandbox has reached \
-its hard max lifetime. Sets idle_expires_at = min(now + ttl_secs, max_lifetime_expires_at), counts as \
-activity, and returns sandbox_id, ttl_seconds, idle_expires_at, and max_lifetime_expires_at."
+                    "Explicitly extend the selected sandbox's idle TTL without changing the hard max lifetime \
+or workspace contents. Optional sandbox_id when one sandbox is active; with multiple active sandboxes \
+pass sandbox_id or the call returns AMBIGUOUS_SANDBOX. ttl_secs defaults to idle_ttl_seconds \
+({idle_minutes} minutes) and must be in 1..={idle_ttl_seconds}; larger or zero values return \
+INVALID_ARGUMENTS. Rejected if the sandbox has reached its hard max lifetime. Sets idle_expires_at = \
+min(now + ttl_secs, max_lifetime_expires_at), counts as activity, and returns sandbox_id, ttl_seconds, \
+idle_expires_at, and max_lifetime_expires_at."
                 ),
                 extend_schema,
             )
             .with_annotations(ToolAnnotations::new().destructive(false).idempotent(false)),
             Tool::new(
                 TOOL_RESET,
-                "Destroy the active sandbox immediately and create a fresh empty sandbox with the same label \
-and network mode. Returns a NEW sandbox_id and the sandbox_create-style output with created=true. \
-/workspace contents are NOT restored or snapshotted (future work). Returns NO_ACTIVE_SANDBOX when no \
-sandbox is active; destroy/create failures return structured errors."
+                "Destroy the selected sandbox immediately and create a fresh empty sandbox with the same \
+label and network mode. Optional sandbox_id when one sandbox is active; with multiple active sandboxes \
+pass sandbox_id or the call returns AMBIGUOUS_SANDBOX. Returns a NEW sandbox_id and the \
+sandbox_create-style output with created=true. /workspace contents are NOT restored or snapshotted \
+(future work). Returns NO_ACTIVE_SANDBOX when no sandbox is active; destroy/create failures return \
+structured errors."
                     .to_owned(),
                 reset_schema,
             )
             .with_annotations(ToolAnnotations::new().destructive(true).idempotent(false)),
             Tool::new(
                 TOOL_DESTROY,
-                "Immediately delete the active sandbox pod and all processes, background jobs, and files in \
-it. Idempotent: returns existed=false, destroyed=false when no matching sandbox is active."
+                "Immediately delete the selected sandbox pod and all processes, background jobs, and files \
+in it. Optional sandbox_id when one sandbox is active; with multiple active sandboxes pass sandbox_id or \
+the call returns AMBIGUOUS_SANDBOX. Idempotent: returns existed=false, destroyed=false when no matching \
+sandbox is active."
                     .to_owned(),
                 destroy_schema,
             )
@@ -410,6 +440,17 @@ returns a clean result with killed=false, and a missing job returns JOB_NOT_FOUN
                 kill_schema,
             )
             .with_annotations(ToolAnnotations::new().destructive(true).idempotent(true)),
+            Tool::new(
+                TOOL_LIST,
+                "Read-only snapshot of all active sandboxes sorted by created_at then sandbox_id. Works \
+with zero, one, or many active sandboxes and never extends idle TTL. Returns count, max_sandboxes, and \
+sandboxes with sandbox_id, label, network, adopted, created_at, idle_seconds, idle_ttl_seconds, \
+idle_expires_at, max_lifetime_seconds, max_lifetime_expires_at, exists, phase, message, and last_exec \
+summary when present."
+                    .to_owned(),
+                list_schema,
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true)),
         ]
     }
 
@@ -525,6 +566,11 @@ returns a clean result with killed=false, and a missing job returns JOB_NOT_FOUN
                     .manager
                     .kill_job(args.sandbox_id.as_deref(), &args.job_id)
                     .await?;
+                to_value(&output)
+            }
+            TOOL_LIST => {
+                let _args: ListArgs = parse_args(args)?;
+                let output = self.manager.list().await?;
                 to_value(&output)
             }
             other => Err(ToolFailure {
@@ -667,6 +713,7 @@ impl ServerHandler for McpHandler {
                 | TOOL_UPLOAD
                 | TOOL_DOWNLOAD
                 | TOOL_STATUS
+                | TOOL_LIST
                 | TOOL_EXTEND
                 | TOOL_RESET
                 | TOOL_DESTROY
@@ -729,6 +776,7 @@ mod tests {
             max_output_bytes: 262_144,
             max_file_bytes: 2 * 1024 * 1024,
             max_jobs: 8,
+            max_sandboxes: 1,
             limits: ResourceLimits::default(),
         };
         let metrics = Arc::new(Metrics::new().unwrap());
@@ -767,7 +815,8 @@ mod tests {
                 TOOL_DESTROY,
                 TOOL_LS,
                 TOOL_JOBS,
-                TOOL_KILL
+                TOOL_KILL,
+                TOOL_LIST
             ]
         );
         for tool in &tools {
