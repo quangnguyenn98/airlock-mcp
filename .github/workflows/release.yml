@@ -130,7 +130,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: read
+      # sbom-action attaches generated SBOMs to the GitHub release, which
+      # requires contents: write. Publishing images still uses packages: write.
+      contents: write
       packages: write
       id-token: write
       attestations: write
