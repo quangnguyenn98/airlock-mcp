@@ -40,6 +40,16 @@ With ZeroClaw v0.9.1's `transport = "http"` client:
   `SANDBOX_MCP_EXEC_MAX_TIMEOUT_SECS` (for example to 570) so the server
   always returns before the client gives up.
 
+## Client-side path guard
+
+ZeroClaw's host path guard scans the entire `sandbox_exec` `command` string
+before sending it, so absolute paths such as `/workspace/...`, `/usr/bin/...`,
+or `/proc/...` in a command are blocked client-side even though they would be
+valid inside the sandbox. Use relative paths and a working directory under
+`/workspace` instead: set the `cwd` argument to a relative path such as `"src"`
+(or `cd` to a relative directory) and run `ls`, `./script.sh`, and similar
+relative commands rather than `ls /workspace/src`.
+
 ## Example configuration (placeholders only)
 
 Add a server definition, a bundle that grants it, and a grant on your agent.

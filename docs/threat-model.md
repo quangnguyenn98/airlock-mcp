@@ -56,6 +56,19 @@ Every Pod in the sandbox namespace must satisfy all of the following
 - `automountServiceAccountToken: false`; only the `default` ServiceAccount name
   is allowed.
 - No host namespaces (`hostNetwork`, `hostPID`, `hostIPC` false/absent).
+- No `hostPort` on any container port (absent or `0`).
+- No `envFrom`, and every `env` entry uses a literal `value` (`valueFrom`
+  Secret/ConfigMap/field references are denied).
+- No `imagePullSecrets`.
+- Default DNS only: `dnsPolicy` absent or `ClusterFirst`, and `dnsConfig`
+  absent or empty.
+- No placement overrides: `nodeName` must be absent on create and may only
+  keep its already-assigned value on update (scheduler binding uses the
+  `pods/binding` subresource, which the policy does not match);
+  `nodeSelector` absent/empty except the base RuntimeClass's
+  `kubernetes.io/os: linux` selector merged by admission; `tolerations`
+  absent except the API server's default not-ready/unreachable tolerations
+  (up to 300 s each).
 - Exactly one container (no init/ephemeral containers), named `sandbox`, using
   the exact image configured in `sandbox-mcp-config`.
 - Container `privileged: false`, `allowPrivilegeEscalation: false`,
@@ -71,6 +84,13 @@ Every Pod in the sandbox namespace must satisfy all of the following
   `LimitRange` caps them at 2 CPU / 2 GiB / 6 GiB and a `ResourceQuota` limits
   the namespace to 2 Pods and aggregate caps.
 - Required labels identify the sandbox and the managing server.
+
+The policy matches Pod `CREATE` and `UPDATE` so forbidden fields cannot be
+added after creation; subresources such as `pods/binding`, `pods/status`, and
+`pods/exec` are not matched. The API server's RuntimeClass and
+DefaultTolerationSeconds mutating admission plugins run before validation, so
+the policy allowlists only the base RuntimeClass nodeSelector and the default
+tolerations they inject.
 
 The server constructs this spec in `src/backend/kubernetes.rs` and unit tests
 assert every field. `HOME=/workspace` and `TMPDIR=/tmp`; `/workspace` is a 4 GiB
@@ -153,7 +173,10 @@ ephemeral (inside the sandbox Pod).
   `sandbox-mcp-config` ConfigMap. Anyone who can edit that ConfigMap in the
   control namespace can change the allowed image; protect that namespace's
   write access (and the `sandbox-mcp` ServiceAccount has no ConfigMap write
-  permissions).
+  permissions). The policy also allowlists the base RuntimeClass
+  `scheduling.nodeSelector` (`kubernetes.io/os: linux`) and the default
+  not-ready/unreachable tolerations; changing the RuntimeClass selector or the
+  API server's default toleration seconds requires updating the policy.
 - **Availability.** Sandbox workloads share the node with other workloads;
   limits, quota, low priority, and single-slot lifecycle bound but do not
   eliminate resource contention (for example node disk pressure from
@@ -163,7 +186,10 @@ ephemeral (inside the sandbox Pod).
 
 1. The ValidatingAdmissionPolicy and Binding are installed and not disabled;
    `runtimeClassName: gvisor` maps to a real `runsc` RuntimeClass on every
-   schedulable node (or use a nodeSelector).
+   schedulable node. Restrict nodes through the RuntimeClass
+   `scheduling.nodeSelector` (the base uses `kubernetes.io/os: linux`); a Pod
+   `nodeSelector` is rejected, and changing the RuntimeClass selector requires
+   updating the admission policy allowlist.
 2. The `sandbox-mcp` Role stays scoped to the sandbox namespace and does not
    gain `pods/attach`, `create pods` outside it, Secrets, or cluster-wide
    permissions.

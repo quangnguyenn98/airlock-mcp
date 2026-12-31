@@ -16,7 +16,7 @@ by any agent framework; any MCP Streamable HTTP client with bearer auth works.
 
 ## Status
 
-Early development (`v0.1.0`). APIs, manifests, and limits may still change.
+Early development (`v0.3.0`). APIs, manifests, and limits may still change.
 
 ## Design at a glance
 
@@ -28,13 +28,16 @@ Early development (`v0.1.0`). APIs, manifests, and limits may still change.
   TTL (default 30 min), hard maximum lifetime (default 4 h), explicit
   `sandbox_destroy`, and background/orphan cleanup.
 - **No implicit trust**: sandbox Pods have no ServiceAccount token, no PVC, no
-  host mounts, no privileged mode, no access to private networks or cloud
-  metadata, and run with seccomp `RuntimeDefault` and dropped capabilities.
+  host mounts, no privileged mode, no host ports, no env/secret references, no
+  image pull secrets, no placement overrides, default DNS, no access to
+  private networks or cloud metadata, and run with seccomp `RuntimeDefault`
+  and dropped capabilities.
 - **Explicit data boundary**: the sandbox starts empty; text/base64 files move
   only through size-limited `sandbox_upload` and `sandbox_download`.
-- **Fail closed**: a ValidatingAdmissionPolicy rejects any Pod in the sandbox
-  namespace without `runtimeClassName: gvisor`. Plain `runc` is never accepted
-  as a fallback.
+- **Fail closed**: a ValidatingAdmissionPolicy enforces the full sandbox Pod
+  contract on CREATE and UPDATE, rejecting missing `runtimeClassName: gvisor`,
+  host ports, env/secret references, image pull secrets, placement overrides,
+  and non-default DNS. Plain `runc` is never accepted as a fallback.
 - **Observability**: structured JSON audit logs and Prometheus metrics.
 - **Rust stack**: `tokio`, `axum`, official `rmcp` MCP SDK, `kube`
   (`Api::exec`/`AttachParams`), `k8s-openapi`, `rustls` only.
@@ -235,9 +238,11 @@ ephemeral rootfs so package installation works. This project is designed for a
 single-operator or trusted-control-plane deployment; it is not a hardened
 multi-tenant sandbox service.
 
-- The admission policy fails closed if `runtimeClassName: gvisor` is missing;
-  do not weaken it or deploy the server with RBAC that allows creating Pods
-  outside the sandbox namespace.
+- The admission policy fails closed if `runtimeClassName: gvisor` is missing
+  or if pod hardening fields are weakened (host ports, env/secret references,
+  image pull secrets, placement overrides, non-default DNS); do not weaken it
+  or deploy the server with RBAC that allows creating Pods outside the sandbox
+  namespace.
 - Sandboxes have public internet egress by design (for package installs and
   downloads). Keep the private/metadata CIDR exclusions in the NetworkPolicy
   and verify your CNI enforces NetworkPolicy for gVisor Pods.
@@ -279,6 +284,9 @@ test`; review and run them manually against a test cluster:
   tokens are unreachable.
 - `tests/smoke/mcp-flow.sh` exercises `/mcp` end-to-end with `curl` and
   `jq` against a running server.
+- `tests/smoke/admission.sh` checks that the admission policy accepts a valid
+  sandbox-shaped Pod (including scheduler binding and a metadata update) and
+  rejects a Pod with each forbidden field.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
@@ -294,7 +302,7 @@ images/sandbox-mcp/     multi-stage Rust build -> distroless image
 src/                    MCP server, tool handlers, manager, backend trait + Kubernetes/fake backends
 examples/               example MCP client configuration with placeholders
 docs/                   threat model, Talos/gVisor setup, backend notes, ZeroClaw setup
-tests/                  integration tests and cluster isolation/egress smoke scripts
+tests/                  integration tests and cluster admission/isolation/egress smoke scripts
 .github/workflows/      lint, test, audit, secret scan, build, sign, SBOM, publish
 ```
 
