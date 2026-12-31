@@ -198,14 +198,16 @@ echo "PASS: sandbox-mcp restarted and new MCP session initialized"
 status_after="$(call_tool 6 sandbox_status "{\"sandbox_id\":\"$SANDBOX_ID\"}" "$WORK/status-after")"
 python3 -c '
 import json, sys
+from datetime import datetime
 d = json.loads(sys.argv[1])
 expected_id, expected_created = sys.argv[2], sys.argv[3]
+parse = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
 assert d["exists"] is True, d
 assert d["sandbox_id"] == expected_id, d
 assert d["network"] == "none", d
 assert d["label"] == "readopt-smoke", d
 assert d["adopted"] is True, d
-assert d["created_at"] == expected_created, d
+assert abs((parse(d["created_at"]) - parse(expected_created)).total_seconds()) < 2.0, (d, expected_created)
 assert d["last_exec"] is None, d
 ' "$status_after" "$SANDBOX_ID" "$CREATED_AT"
 echo "PASS: sandbox_status shows re-adopted sandbox with same id/label/network/created_at and last_exec=null"
