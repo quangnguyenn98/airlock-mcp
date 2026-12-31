@@ -134,6 +134,7 @@ async fn run() -> Result<()> {
         max_output_bytes = config.max_output_bytes,
         max_file_bytes = config.max_file_bytes,
         max_jobs = config.max_jobs,
+        max_sandboxes = config.max_sandboxes,
         "sandbox-mcp server started"
     );
 

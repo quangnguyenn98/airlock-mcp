@@ -1,8 +1,9 @@
-//! Single-slot sandbox lifecycle manager.
+//! Sandbox lifecycle manager.
 //!
-//! The manager owns the one active sandbox slot, enforces idle and maximum
-//! lifetimes, limits exec output and file transfers, serializes concurrent
-//! state transitions, and records audit logs and Prometheus metrics.
+//! The manager owns the active sandbox map (bounded by `max_sandboxes`,
+//! default 1), enforces per-sandbox idle and maximum lifetimes, limits exec
+//! output and file transfers, serializes concurrent state transitions, and
+//! records audit logs and Prometheus metrics.
 //!
 //! All lifecycle timing uses `tokio::time::Instant` so tests can pause time.
 
@@ -42,7 +43,6 @@ const MAX_LS_ENTRIES: usize = 1000;
 const ADOPT_LIST_ATTEMPTS: usize = 5;
 const ADOPT_LIST_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const ADOPT_LIST_MAX_BACKOFF: Duration = Duration::from_secs(2);
-const MAX_ACTIVE_SANDBOXES: usize = 1;
 
 /// Upload/download content encoding accepted by [`SandboxManager::upload`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,7 @@ pub struct ManagerConfig {
     pub max_output_bytes: usize,
     pub max_file_bytes: usize,
     pub max_jobs: usize,
+    pub max_sandboxes: usize,
     pub limits: ResourceLimits,
 }
 
@@ -86,6 +87,7 @@ impl From<&Config> for ManagerConfig {
             max_output_bytes: config.max_output_bytes,
             max_file_bytes: config.max_file_bytes,
             max_jobs: config.max_jobs,
+            max_sandboxes: config.max_sandboxes,
             limits: config.resource_limits(),
         }
     }
@@ -97,6 +99,15 @@ impl From<&Config> for ManagerConfig {
 pub enum ManagerError {
     #[error("no active sandbox; call sandbox_create first")]
     NoActiveSandbox,
+    #[error("multiple sandboxes are active; pass sandbox_id to select one")]
+    AmbiguousSandbox {
+        count: usize,
+        active_ids: Vec<String>,
+    },
+    #[error(
+        "sandbox limit reached (max_sandboxes={max}); destroy an existing sandbox or wait for expiry"
+    )]
+    SandboxLimit { max: usize },
     #[error("sandbox not found or no longer active")]
     SandboxNotFound,
     #[error("sandbox expired and was destroyed")]
@@ -135,6 +146,8 @@ impl ManagerError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NoActiveSandbox => "NO_ACTIVE_SANDBOX",
+            Self::AmbiguousSandbox { .. } => "AMBIGUOUS_SANDBOX",
+            Self::SandboxLimit { .. } => "SANDBOX_LIMIT",
             Self::SandboxNotFound => "SANDBOX_NOT_FOUND",
             Self::SandboxExpired => "SANDBOX_EXPIRED",
             Self::SandboxDestroyed => "SANDBOX_DESTROYED",
@@ -168,6 +181,10 @@ impl ManagerError {
                 "active sandbox uses network mode '{}', not '{}'",
                 active.as_str(),
                 requested.as_str()
+            ),
+            Self::AmbiguousSandbox { count, active_ids } => format!(
+                "multiple sandboxes are active ({count}); pass sandbox_id to select one (active: {})",
+                active_ids.join(", ")
             ),
             other => other.to_string(),
         }
@@ -316,6 +333,39 @@ pub struct StatusOutput {
     pub last_exec: Option<LastExecInfo>,
 }
 
+/// One active sandbox entry returned by `sandbox_list`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SandboxListEntry {
+    pub sandbox_id: String,
+    pub label: Option<String>,
+    pub network: NetworkMode,
+    pub adopted: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    pub idle_seconds: u64,
+    pub idle_ttl_seconds: u64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub idle_expires_at: OffsetDateTime,
+    pub max_lifetime_seconds: u64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub max_lifetime_expires_at: OffsetDateTime,
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_exec: Option<LastExecInfo>,
+}
+
+/// Result of `sandbox_list`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListOutput {
+    pub count: usize,
+    pub max_sandboxes: usize,
+    pub sandboxes: Vec<SandboxListEntry>,
+}
+
 /// Result of `sandbox_extend`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExtendOutput {
@@ -330,7 +380,10 @@ pub struct ExtendOutput {
 /// Summary of startup re-adoption.
 #[derive(Debug, Clone, Default)]
 pub struct AdoptionSummary {
+    /// Newest adopted sandbox id (kept for single-sandbox compatibility).
     pub adopted_sandbox_id: Option<String>,
+    /// All adopted sandbox ids, newest first.
+    pub adopted_sandbox_ids: Vec<String>,
     pub deleted_malformed: usize,
     pub deleted_expired: usize,
     pub deleted_excess: usize,
@@ -502,10 +555,18 @@ impl ActiveSandbox {
 }
 
 struct SlotState {
-    active: Option<Arc<ActiveSandbox>>,
+    active: BTreeMap<String, Arc<ActiveSandbox>>,
 }
 
-/// Manages the single active sandbox slot and all tool operations.
+fn ambiguous_error(state: &SlotState) -> ManagerError {
+    let active_ids: Vec<String> = state.active.keys().cloned().collect();
+    ManagerError::AmbiguousSandbox {
+        count: active_ids.len(),
+        active_ids,
+    }
+}
+
+/// Manages the active sandbox map and all tool operations.
 pub struct SandboxManager {
     backend: Arc<dyn SandboxBackend>,
     config: ManagerConfig,
@@ -525,7 +586,9 @@ impl SandboxManager {
             backend,
             config,
             metrics,
-            state: Mutex::new(SlotState { active: None }),
+            state: Mutex::new(SlotState {
+                active: BTreeMap::new(),
+            }),
         })
     }
 
@@ -546,7 +609,7 @@ impl SandboxManager {
 
     fn set_gauge_from_state(&self, state: &SlotState) {
         self.metrics
-            .set_active_sandboxes(i64::from(state.active.is_some()));
+            .set_active_sandboxes(i64::try_from(state.active.len()).unwrap_or(i64::MAX));
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -591,7 +654,8 @@ impl SandboxManager {
         }
     }
 
-    /// `sandbox_create`: create a sandbox, or return the active one.
+    /// `sandbox_create`: create a sandbox, or (with `max_sandboxes = 1`)
+    /// return the active one.
     pub async fn create(
         &self,
         label: Option<String>,
@@ -602,10 +666,12 @@ impl SandboxManager {
 
         loop {
             let mut state = self.state.lock().await;
-            if let Some(active) = state.active.clone() {
+            if self.config.max_sandboxes == 1
+                && let Some(active) = state.active.values().next().cloned()
+            {
                 let now = Instant::now();
                 if let Some(reason) = active.expired_reason(now, self.config.max_lifetime) {
-                    state.active = None;
+                    state.active.remove(&active.id);
                     self.set_gauge_from_state(&state);
                     self.clear_lifecycle_metrics(&active.id);
                     drop(state);
@@ -615,7 +681,7 @@ impl SandboxManager {
 
                 match self.backend.status(&active.id).await {
                     Ok(status) if !status.exists => {
-                        state.active = None;
+                        state.active.remove(&active.id);
                         self.set_gauge_from_state(&state);
                         self.clear_lifecycle_metrics(&active.id);
                         active.mark_destroyed();
@@ -673,6 +739,74 @@ impl SandboxManager {
                         return Ok(self.create_output(&active, false));
                     }
                 }
+            } else if self.config.max_sandboxes > 1 {
+                let now = Instant::now();
+                let expired: Vec<(Arc<ActiveSandbox>, &'static str)> = state
+                    .active
+                    .values()
+                    .filter_map(|active| {
+                        active
+                            .expired_reason(now, self.config.max_lifetime)
+                            .map(|reason| (Arc::clone(active), reason))
+                    })
+                    .collect();
+                if !expired.is_empty() {
+                    for (active, _) in &expired {
+                        state.active.remove(&active.id);
+                        self.clear_lifecycle_metrics(&active.id);
+                    }
+                    self.set_gauge_from_state(&state);
+                    drop(state);
+                    for (active, reason) in expired {
+                        info!(
+                            event = "sandbox_expired",
+                            sandbox_id = %active.id,
+                            reason,
+                            "sandbox expired before create"
+                        );
+                        self.destroy_slot(active, reason).await;
+                    }
+                    continue;
+                }
+
+                if state.active.len() >= self.config.max_sandboxes {
+                    let snapshot: Vec<Arc<ActiveSandbox>> =
+                        state.active.values().cloned().collect();
+                    let mut absent = Vec::new();
+                    for active in snapshot {
+                        if let Ok(status) = self.backend.status(&active.id).await
+                            && !status.exists
+                        {
+                            absent.push(active);
+                        }
+                    }
+                    if !absent.is_empty() {
+                        for active in absent {
+                            if state.active.remove(&active.id).is_some() {
+                                self.clear_lifecycle_metrics(&active.id);
+                                active.mark_destroyed();
+                                self.metrics.record_destroy("absent");
+                                info!(
+                                    event = "sandbox_reaped_externally",
+                                    sandbox_id = %active.id,
+                                    "active sandbox pod no longer exists; freeing capacity"
+                                );
+                            }
+                        }
+                        self.set_gauge_from_state(&state);
+                        continue;
+                    }
+                    self.metrics.record_create("failed");
+                    warn!(
+                        event = "sandbox_limit_reached",
+                        active_sandboxes = state.active.len(),
+                        max_sandboxes = self.config.max_sandboxes,
+                        "sandbox_create rejected: sandbox limit reached"
+                    );
+                    return Err(ManagerError::SandboxLimit {
+                        max: self.config.max_sandboxes,
+                    });
+                }
             }
 
             let network = network.unwrap_or(NetworkMode::Public);
@@ -693,7 +827,9 @@ impl SandboxManager {
                         Instant::now(),
                         self.config.idle_ttl,
                     ));
-                    state.active = Some(Arc::clone(&active));
+                    state
+                        .active
+                        .insert(created.sandbox_id.clone(), Arc::clone(&active));
                     self.set_gauge_from_state(&state);
                     self.metrics.record_create("created");
                     info!(
@@ -723,23 +859,35 @@ impl SandboxManager {
     ) -> Result<Arc<ActiveSandbox>, ManagerError> {
         let expired = {
             let mut state = self.state.lock().await;
-            let Some(active) = state.active.clone() else {
+            if state.active.is_empty() {
                 return Err(ManagerError::NoActiveSandbox);
-            };
-            if let Some(requested) = sandbox_id
-                && requested != active.id
-            {
-                return Err(ManagerError::SandboxNotFound);
             }
+            let active = if let Some(requested) = sandbox_id {
+                match state.active.get(requested) {
+                    Some(active) => Arc::clone(active),
+                    None => return Err(ManagerError::SandboxNotFound),
+                }
+            } else {
+                if state.active.len() > 1 {
+                    return Err(ambiguous_error(&state));
+                }
+                Arc::clone(
+                    state
+                        .active
+                        .values()
+                        .next()
+                        .expect("active map is not empty"),
+                )
+            };
             if active.is_destroyed() {
-                state.active = None;
+                state.active.remove(&active.id);
                 self.set_gauge_from_state(&state);
                 self.clear_lifecycle_metrics(&active.id);
                 return Err(ManagerError::SandboxDestroyed);
             }
             let now = Instant::now();
             if let Some(reason) = active.expired_reason(now, self.config.max_lifetime) {
-                state.active = None;
+                state.active.remove(&active.id);
                 self.set_gauge_from_state(&state);
                 self.clear_lifecycle_metrics(&active.id);
                 Some((active, reason))
@@ -761,12 +909,8 @@ impl SandboxManager {
 
     async fn clear_slot_if_active(&self, entry: &Arc<ActiveSandbox>) -> bool {
         let mut state = self.state.lock().await;
-        let matches = state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id == entry.id);
+        let matches = state.active.remove(&entry.id).is_some();
         if matches {
-            state.active = None;
             self.set_gauge_from_state(&state);
             self.clear_lifecycle_metrics(&entry.id);
             entry.mark_destroyed();
@@ -814,7 +958,7 @@ impl SandboxManager {
                 event = "sandbox_gone",
                 sandbox_id = %entry.id,
                 error = %error,
-                "sandbox backend reports sandbox gone; cleared active slot"
+                "sandbox backend reports sandbox gone; cleared active sandbox entry"
             );
         }
         map_backend_error(error)
@@ -1493,16 +1637,27 @@ impl SandboxManager {
     pub async fn status(&self, sandbox_id: Option<&str>) -> Result<StatusOutput, ManagerError> {
         let active = {
             let state = self.state.lock().await;
-            state.active.clone()
+            if state.active.is_empty() {
+                return Ok(self.missing_status(sandbox_id.map(str::to_owned)));
+            }
+            if let Some(requested) = sandbox_id {
+                match state.active.get(requested) {
+                    Some(active) => Arc::clone(active),
+                    None => return Ok(self.missing_status(Some(requested.to_owned()))),
+                }
+            } else {
+                if state.active.len() > 1 {
+                    return Err(ambiguous_error(&state));
+                }
+                Arc::clone(
+                    state
+                        .active
+                        .values()
+                        .next()
+                        .expect("active map is not empty"),
+                )
+            }
         };
-        let Some(active) = active else {
-            return Ok(self.missing_status(sandbox_id.map(str::to_owned)));
-        };
-        if let Some(requested) = sandbox_id
-            && requested != active.id
-        {
-            return Ok(self.missing_status(Some(requested.to_owned())));
-        }
 
         let backend_status = match self.backend.status(&active.id).await {
             Ok(status) => status,
@@ -1526,7 +1681,7 @@ impl SandboxManager {
                 info!(
                     event = "sandbox_status_missing",
                     sandbox_id = %active.id,
-                    "sandbox no longer exists; cleared active slot"
+                    "sandbox no longer exists; cleared active sandbox entry"
                 );
             }
             return Ok(self.missing_status(Some(active.id.clone())));
@@ -1558,6 +1713,74 @@ impl SandboxManager {
             max_lifetime_expires_at: Some(now_wall + time_duration(max_remaining)),
             limits: self.config.limits.clone(),
             last_exec: active.last_exec(),
+        })
+    }
+
+    /// `sandbox_list`: read-only snapshot of all active sandboxes.
+    pub async fn list(&self) -> Result<ListOutput, ManagerError> {
+        let actives: Vec<Arc<ActiveSandbox>> = {
+            let state = self.state.lock().await;
+            state.active.values().cloned().collect()
+        };
+        let mut entries = Vec::with_capacity(actives.len());
+        for active in actives {
+            let backend_status = match self.backend.status(&active.id).await {
+                Ok(status) => status,
+                Err(error) => {
+                    let mapped = map_backend_error(error);
+                    warn!(
+                        event = "sandbox_list_status_error",
+                        sandbox_id = %active.id,
+                        code = mapped.code(),
+                        error = %mapped.public_message(),
+                        "sandbox list status query failed"
+                    );
+                    return Err(mapped);
+                }
+            };
+            self.update_lifecycle_metrics(&active);
+            let now = Instant::now();
+            let last_activity = active.last_activity();
+            let idle_elapsed = now.saturating_duration_since(last_activity);
+            let idle_remaining = active.idle_expires_at().saturating_duration_since(now);
+            let max_remaining = self
+                .config
+                .max_lifetime
+                .saturating_sub(now.saturating_duration_since(active.created_at));
+            let now_wall = OffsetDateTime::now_utc();
+            entries.push(SandboxListEntry {
+                sandbox_id: active.id.clone(),
+                label: active.label.clone(),
+                network: active.network,
+                adopted: active.adopted,
+                created_at: active.created_at_wall,
+                idle_seconds: idle_elapsed.as_secs(),
+                idle_ttl_seconds: self.config.idle_ttl.as_secs(),
+                idle_expires_at: now_wall + time_duration(idle_remaining),
+                max_lifetime_seconds: self.config.max_lifetime.as_secs(),
+                max_lifetime_expires_at: now_wall + time_duration(max_remaining),
+                exists: backend_status.exists,
+                phase: backend_status.phase,
+                message: backend_status.message,
+                last_exec: active.last_exec(),
+            });
+        }
+        entries.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.sandbox_id.cmp(&b.sandbox_id))
+        });
+        let count = entries.len();
+        info!(
+            event = "sandbox_list",
+            count,
+            max_sandboxes = self.config.max_sandboxes,
+            "listed active sandboxes"
+        );
+        Ok(ListOutput {
+            count,
+            max_sandboxes: self.config.max_sandboxes,
+            sandboxes: entries,
         })
     }
 
@@ -1631,16 +1854,28 @@ impl SandboxManager {
     /// restored (future work).
     pub async fn reset(&self, sandbox_id: Option<&str>) -> Result<CreateOutput, ManagerError> {
         let mut state = self.state.lock().await;
-        let Some(active) = state.active.clone() else {
+        if state.active.is_empty() {
             return Err(ManagerError::NoActiveSandbox);
-        };
-        if let Some(requested) = sandbox_id
-            && requested != active.id
-        {
-            return Err(ManagerError::SandboxNotFound);
         }
+        let active = if let Some(requested) = sandbox_id {
+            match state.active.get(requested) {
+                Some(active) => Arc::clone(active),
+                None => return Err(ManagerError::SandboxNotFound),
+            }
+        } else {
+            if state.active.len() > 1 {
+                return Err(ambiguous_error(&state));
+            }
+            Arc::clone(
+                state
+                    .active
+                    .values()
+                    .next()
+                    .expect("active map is not empty"),
+            )
+        };
         if active.is_destroyed() {
-            state.active = None;
+            state.active.remove(&active.id);
             self.set_gauge_from_state(&state);
             self.clear_lifecycle_metrics(&active.id);
             return Err(ManagerError::SandboxDestroyed);
@@ -1648,7 +1883,7 @@ impl SandboxManager {
         let old_id = active.id.clone();
         let label = active.label.clone();
         let network = active.network;
-        state.active = None;
+        state.active.remove(&old_id);
         self.set_gauge_from_state(&state);
         self.clear_lifecycle_metrics(&old_id);
         active.mark_destroyed();
@@ -1695,7 +1930,9 @@ impl SandboxManager {
                     Instant::now(),
                     self.config.idle_ttl,
                 ));
-                state.active = Some(Arc::clone(&fresh));
+                state
+                    .active
+                    .insert(created.sandbox_id.clone(), Arc::clone(&fresh));
                 self.set_gauge_from_state(&state);
                 self.metrics.record_create("created");
                 info!(
@@ -1724,8 +1961,8 @@ impl SandboxManager {
     }
 
     /// Adopt existing labeled sandbox pods at startup. Retries the initial
-    /// list a few times with short backoff, then fails closed. Single-slot
-    /// capacity: the newest Pending/Running non-terminating pod is adopted;
+    /// list a few times with short backoff, then fails closed. Up to
+    /// `max_sandboxes` newest Pending/Running non-terminating pods are adopted;
     /// older excess, expired, malformed, and non-Pending/Running pods are
     /// deleted; terminating pods are ignored.
     pub async fn adopt_existing(&self) -> Result<AdoptionSummary, ManagerError> {
@@ -1881,11 +2118,14 @@ impl SandboxManager {
         }
         active_eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.pod_name.cmp(&b.1.pod_name)));
 
-        let mut adopted = None;
+        let max_adopt = self.config.max_sandboxes.max(1);
+        let mut selected: Vec<ExistingSandbox> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
         for (index, (_, pod)) in active_eligible.into_iter().enumerate() {
-            if index >= MAX_ACTIVE_SANDBOXES {
-                let id = pod.sandbox_id.as_deref().unwrap_or_default();
-                match self.backend.destroy(id).await {
+            let id = pod.sandbox_id.clone().unwrap_or_default();
+            let duplicate = !seen_ids.insert(id.clone());
+            if index >= max_adopt || duplicate {
+                match self.backend.destroy(&id).await {
                     Ok(deleted) => {
                         summary.deleted_excess += 1;
                         self.metrics
@@ -1893,7 +2133,8 @@ impl SandboxManager {
                         info!(
                             event = "sandbox_adopt_excess_deleted",
                             sandbox_id = %id,
-                            "deleted excess sandbox pod at startup (single-slot capacity)"
+                            max_sandboxes = max_adopt,
+                            "deleted excess sandbox pod at startup (capacity exceeded)"
                         );
                     }
                     Err(error) => {
@@ -1909,10 +2150,11 @@ impl SandboxManager {
                 }
                 continue;
             }
-            adopted = Some(pod);
+            selected.push(pod);
         }
 
-        if let Some(pod) = adopted {
+        let mut adopted_sandboxes = Vec::new();
+        for pod in selected {
             let id = pod.sandbox_id.clone().unwrap_or_default();
             let created_at_wall = pod.created_at.unwrap_or(now_wall);
             let elapsed = (now_wall - created_at_wall).max(time::Duration::ZERO);
@@ -1920,36 +2162,49 @@ impl SandboxManager {
             let created_instant = now_instant.checked_sub(elapsed_std).unwrap_or(now_instant);
             let label = pod.label.clone();
             let active = Arc::new(ActiveSandbox::new(
-                id.clone(),
-                label.clone(),
+                id,
+                label,
                 pod.network,
                 true,
                 created_at_wall,
                 created_instant,
                 self.config.idle_ttl,
             ));
+            adopted_sandboxes.push((pod, active));
+        }
+
+        if !adopted_sandboxes.is_empty() {
             let mut state = self.state.lock().await;
-            state.active = Some(Arc::clone(&active));
+            for (_, active) in &adopted_sandboxes {
+                state.active.insert(active.id.clone(), Arc::clone(active));
+            }
             self.set_gauge_from_state(&state);
             drop(state);
-            self.update_lifecycle_metrics(&active);
-            summary.adopted_sandbox_id = Some(id.clone());
-            info!(
-                event = "sandbox_adopted",
-                sandbox_id = %id,
-                pod_name = %pod.pod_name,
-                phase = ?pod.phase,
-                network = pod.network.as_str(),
-                label = ?label,
-                created_at = %created_at_wall,
-                idle_ttl_seconds = self.config.idle_ttl.as_secs(),
-                max_lifetime_seconds = self.config.max_lifetime.as_secs(),
-                "adopted existing sandbox pod at startup"
-            );
+            for (pod, active) in &adopted_sandboxes {
+                let id = active.id.clone();
+                self.update_lifecycle_metrics(active);
+                summary.adopted_sandbox_ids.push(id.clone());
+                if summary.adopted_sandbox_id.is_none() {
+                    summary.adopted_sandbox_id = Some(id.clone());
+                }
+                info!(
+                    event = "sandbox_adopted",
+                    sandbox_id = %id,
+                    pod_name = %pod.pod_name,
+                    phase = ?pod.phase,
+                    network = pod.network.as_str(),
+                    label = ?active.label,
+                    created_at = %active.created_at_wall,
+                    idle_ttl_seconds = self.config.idle_ttl.as_secs(),
+                    max_lifetime_seconds = self.config.max_lifetime.as_secs(),
+                    "adopted existing sandbox pod at startup"
+                );
+            }
         }
         info!(
             event = "sandbox_adopt_complete",
             adopted_sandbox_id = ?summary.adopted_sandbox_id,
+            adopted_sandbox_ids = ?summary.adopted_sandbox_ids,
             deleted_malformed = summary.deleted_malformed,
             deleted_expired = summary.deleted_expired,
             deleted_excess = summary.deleted_excess,
@@ -1963,23 +2218,36 @@ impl SandboxManager {
     pub async fn destroy(&self, sandbox_id: Option<&str>) -> Result<DestroyOutput, ManagerError> {
         let taken = {
             let mut state = self.state.lock().await;
-            let Some(active) = state.active.clone() else {
+            if state.active.is_empty() {
                 return Ok(DestroyOutput {
                     sandbox_id: sandbox_id.map(str::to_owned),
                     existed: false,
                     destroyed: false,
                 });
-            };
-            if let Some(requested) = sandbox_id
-                && requested != active.id
-            {
-                return Ok(DestroyOutput {
-                    sandbox_id: Some(requested.to_owned()),
-                    existed: false,
-                    destroyed: false,
-                });
             }
-            state.active = None;
+            let active = if let Some(requested) = sandbox_id {
+                match state.active.remove(requested) {
+                    Some(active) => active,
+                    None => {
+                        return Ok(DestroyOutput {
+                            sandbox_id: Some(requested.to_owned()),
+                            existed: false,
+                            destroyed: false,
+                        });
+                    }
+                }
+            } else {
+                if state.active.len() > 1 {
+                    return Err(ambiguous_error(&state));
+                }
+                let id = state
+                    .active
+                    .keys()
+                    .next()
+                    .cloned()
+                    .expect("active map is not empty");
+                state.active.remove(&id).expect("active entry exists")
+            };
             self.set_gauge_from_state(&state);
             self.clear_lifecycle_metrics(&active.id);
             active
@@ -2017,35 +2285,64 @@ impl SandboxManager {
         }
     }
 
-    /// One cleanup pass: destroy the active sandbox if its TTL elapsed.
+    /// One cleanup pass: destroy every active sandbox whose TTL elapsed.
+    /// Returns the first destroyed sandbox id (if any).
     pub async fn cleanup_expired(&self) -> Option<String> {
+        self.cleanup_expired_ids().await.into_iter().next()
+    }
+
+    async fn cleanup_expired_ids(&self) -> Vec<String> {
         let expired = {
             let mut state = self.state.lock().await;
-            let active = state.active.clone()?;
-            let Some(reason) = active.expired_reason(Instant::now(), self.config.max_lifetime)
-            else {
-                self.update_lifecycle_metrics(&active);
-                return None;
-            };
-            state.active = None;
+            let now = Instant::now();
+            let expired_ids: Vec<(String, &'static str)> = state
+                .active
+                .values()
+                .filter_map(|active| {
+                    active
+                        .expired_reason(now, self.config.max_lifetime)
+                        .map(|reason| (active.id.clone(), reason))
+                })
+                .collect();
+            if expired_ids.is_empty() {
+                let remaining: Vec<Arc<ActiveSandbox>> = state.active.values().cloned().collect();
+                drop(state);
+                for active in remaining {
+                    self.update_lifecycle_metrics(&active);
+                }
+                return Vec::new();
+            }
+            let mut expired = Vec::new();
+            for (id, reason) in expired_ids {
+                if let Some(active) = state.active.remove(&id) {
+                    self.clear_lifecycle_metrics(&id);
+                    expired.push((active, reason));
+                }
+            }
             self.set_gauge_from_state(&state);
-            self.clear_lifecycle_metrics(&active.id);
-            (active, reason)
+            let remaining: Vec<Arc<ActiveSandbox>> = state.active.values().cloned().collect();
+            drop(state);
+            for active in remaining {
+                self.update_lifecycle_metrics(&active);
+            }
+            expired
         };
-        let (active, reason) = expired;
-        let id = active.id.clone();
-        self.destroy_slot(active, reason).await;
-        Some(id)
+        let mut ids = Vec::new();
+        for (active, reason) in expired {
+            ids.push(active.id.clone());
+            self.destroy_slot(active, reason).await;
+        }
+        ids
     }
 
     /// One orphan cleanup pass: remove managed sandbox pods that do not match
-    /// the active slot (for example leftovers from a previous process).
+    /// any active sandbox (for example leftovers from a previous process).
     pub async fn run_orphan_cleanup(&self) -> Option<usize> {
         // Hold the state lock across listing/deleting so a sandbox created
         // concurrently can never be mistaken for an orphan.
         let state = self.state.lock().await;
-        let active_id = state.active.as_ref().map(|active| active.id.clone());
-        match self.backend.cleanup_orphans(active_id.as_deref()).await {
+        let active_ids: Vec<String> = state.active.keys().cloned().collect();
+        match self.backend.cleanup_orphans(&active_ids).await {
             Ok(deleted) => {
                 if !deleted.is_empty() {
                     info!(
@@ -2087,51 +2384,53 @@ impl SandboxManager {
         })
     }
 
-    /// Best-effort cleanup of the active sandbox during graceful shutdown.
+    /// Best-effort cleanup of all active sandboxes during graceful shutdown.
     pub async fn shutdown(&self) {
-        let active = {
+        let actives: Vec<Arc<ActiveSandbox>> = {
             let mut state = self.state.lock().await;
-            let active = state.active.take();
+            let actives: Vec<Arc<ActiveSandbox>> =
+                std::mem::take(&mut state.active).into_values().collect();
             self.set_gauge_from_state(&state);
-            active
+            actives
         };
-        let Some(active) = active else {
-            return;
-        };
-        self.clear_lifecycle_metrics(&active.id);
-        active.mark_destroyed();
-        match tokio::time::timeout(Duration::from_secs(5), self.backend.destroy(&active.id)).await {
-            Ok(Ok(deleted)) => {
-                self.metrics
-                    .record_destroy(if deleted { "destroyed" } else { "absent" });
-                info!(
-                    event = "sandbox_destroyed",
-                    sandbox_id = %active.id,
-                    reason = "shutdown",
-                    "sandbox destroyed on shutdown"
-                );
-            }
-            Ok(Err(error)) => {
-                self.metrics.record_destroy("failed");
-                self.metrics.record_cleanup_failure("shutdown");
-                warn!(
-                    event = "sandbox_destroy_failed",
-                    sandbox_id = %active.id,
-                    reason = "shutdown",
-                    error = %error,
-                    "failed to destroy sandbox on shutdown"
-                );
-            }
-            Err(_) => {
-                self.metrics.record_destroy("failed");
-                self.metrics.record_cleanup_failure("shutdown");
-                warn!(
-                    event = "sandbox_destroy_failed",
-                    sandbox_id = %active.id,
-                    reason = "shutdown",
-                    error = "timeout",
-                    "sandbox destroy timed out on shutdown"
-                );
+        for active in actives {
+            self.clear_lifecycle_metrics(&active.id);
+            active.mark_destroyed();
+            match tokio::time::timeout(Duration::from_secs(5), self.backend.destroy(&active.id))
+                .await
+            {
+                Ok(Ok(deleted)) => {
+                    self.metrics
+                        .record_destroy(if deleted { "destroyed" } else { "absent" });
+                    info!(
+                        event = "sandbox_destroyed",
+                        sandbox_id = %active.id,
+                        reason = "shutdown",
+                        "sandbox destroyed on shutdown"
+                    );
+                }
+                Ok(Err(error)) => {
+                    self.metrics.record_destroy("failed");
+                    self.metrics.record_cleanup_failure("shutdown");
+                    warn!(
+                        event = "sandbox_destroy_failed",
+                        sandbox_id = %active.id,
+                        reason = "shutdown",
+                        error = %error,
+                        "failed to destroy sandbox on shutdown"
+                    );
+                }
+                Err(_) => {
+                    self.metrics.record_destroy("failed");
+                    self.metrics.record_cleanup_failure("shutdown");
+                    warn!(
+                        event = "sandbox_destroy_failed",
+                        sandbox_id = %active.id,
+                        reason = "shutdown",
+                        error = "timeout",
+                        "sandbox destroy timed out on shutdown"
+                    );
+                }
             }
         }
     }
@@ -2348,6 +2647,7 @@ mod tests {
             max_output_bytes: 262_144,
             max_file_bytes: 2 * 1024 * 1024,
             max_jobs: 8,
+            max_sandboxes: 1,
             limits: ResourceLimits::default(),
         };
         edit(&mut config);
@@ -3651,5 +3951,590 @@ mod tests {
         assert_eq!(error.code(), "BACKEND_ERROR");
         assert_eq!(backend.list_existing_calls(), ADOPT_LIST_ATTEMPTS);
         assert!(!manager.status(None).await.unwrap().exists);
+    }
+
+    #[tokio::test]
+    async fn multi_create_list_and_sandbox_limit() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+        });
+
+        let empty = manager.list().await.unwrap();
+        assert_eq!(empty.count, 0);
+        assert_eq!(empty.max_sandboxes, 2);
+        assert!(empty.sandboxes.is_empty());
+
+        let first = manager
+            .create(Some("alpha".into()), Some(NetworkMode::None))
+            .await
+            .unwrap();
+        assert!(first.created);
+        assert_eq!(first.label.as_deref(), Some("alpha"));
+        assert_eq!(first.network, NetworkMode::None);
+
+        let second = manager.create(Some("beta".into()), None).await.unwrap();
+        assert!(second.created);
+        assert_ne!(first.sandbox_id, second.sandbox_id);
+        assert_eq!(second.label.as_deref(), Some("beta"));
+        assert_eq!(second.network, NetworkMode::Public);
+        assert_eq!(backend.create_calls(), 2);
+
+        let limit = manager.create(None, None).await.unwrap_err();
+        assert_eq!(limit.code(), "SANDBOX_LIMIT");
+        assert!(limit.public_message().contains("max_sandboxes=2"));
+        assert_eq!(backend.create_calls(), 2);
+
+        let list = manager.list().await.unwrap();
+        assert_eq!(list.count, 2);
+        assert_eq!(list.max_sandboxes, 2);
+        assert_eq!(list.sandboxes.len(), 2);
+        let ids: Vec<_> = list
+            .sandboxes
+            .iter()
+            .map(|entry| entry.sandbox_id.as_str())
+            .collect();
+        assert!(ids.contains(&first.sandbox_id.as_str()));
+        assert!(ids.contains(&second.sandbox_id.as_str()));
+        for entry in &list.sandboxes {
+            assert!(entry.exists);
+            assert_eq!(entry.phase.as_deref(), Some("Running"));
+            assert!(entry.last_exec.is_none());
+            assert_eq!(entry.idle_ttl_seconds, 1800);
+            assert_eq!(entry.max_lifetime_seconds, 14_400);
+        }
+        let alpha = list
+            .sandboxes
+            .iter()
+            .find(|entry| entry.sandbox_id == first.sandbox_id)
+            .unwrap();
+        assert_eq!(alpha.label.as_deref(), Some("alpha"));
+        assert_eq!(alpha.network, NetworkMode::None);
+        let beta = list
+            .sandboxes
+            .iter()
+            .find(|entry| entry.sandbox_id == second.sandbox_id)
+            .unwrap();
+        assert_eq!(beta.label.as_deref(), Some("beta"));
+        assert_eq!(beta.network, NetworkMode::Public);
+    }
+
+    #[tokio::test]
+    async fn multi_ambiguous_sandbox_and_explicit_selection() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+        });
+        let a = manager.create(Some("a".into()), None).await.unwrap();
+        let b = manager.create(Some("b".into()), None).await.unwrap();
+        backend.put_file(&a.sandbox_id, "a.txt", b"from-a");
+        backend.put_file(&b.sandbox_id, "b.txt", b"from-b");
+
+        let ambiguous_errors: Vec<ManagerError> = vec![
+            manager
+                .exec(None, "true".into(), None, None)
+                .await
+                .unwrap_err(),
+            manager.status(None).await.unwrap_err(),
+            manager
+                .upload(None, "x.txt", "x", TransferEncoding::Text)
+                .await
+                .unwrap_err(),
+            manager.download(None, "a.txt").await.unwrap_err(),
+            manager.ls(None, None, false).await.unwrap_err(),
+            manager.jobs(None).await.unwrap_err(),
+            manager.kill_job(None, "job-x").await.unwrap_err(),
+            manager.extend(None, None).await.unwrap_err(),
+            manager.reset(None).await.unwrap_err(),
+            manager.destroy(None).await.unwrap_err(),
+        ];
+        for error in ambiguous_errors {
+            assert_eq!(error.code(), "AMBIGUOUS_SANDBOX", "{error:?}");
+            let message = error.public_message();
+            assert!(message.contains('2'), "{message}");
+            assert!(message.contains(&a.sandbox_id), "{message}");
+            assert!(message.contains(&b.sandbox_id), "{message}");
+        }
+        // Ambiguous calls must not have changed state.
+        assert_eq!(manager.list().await.unwrap().count, 2);
+        assert!(backend.has_sandbox(&a.sandbox_id));
+        assert!(backend.has_sandbox(&b.sandbox_id));
+
+        let exec_a = manager
+            .exec(Some(&a.sandbox_id), "echo a".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(exec_a.sandbox_id, a.sandbox_id);
+        let exec_b = manager
+            .exec(Some(&b.sandbox_id), "echo b".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(exec_b.sandbox_id, b.sandbox_id);
+
+        let downloaded_a = manager
+            .download(Some(&a.sandbox_id), "a.txt")
+            .await
+            .unwrap();
+        assert_eq!(downloaded_a.content, "from-a");
+        assert_eq!(
+            manager
+                .download(Some(&a.sandbox_id), "b.txt")
+                .await
+                .unwrap_err()
+                .code(),
+            "FILE_NOT_FOUND"
+        );
+
+        let status_b = manager.status(Some(&b.sandbox_id)).await.unwrap();
+        assert_eq!(status_b.sandbox_id.as_deref(), Some(b.sandbox_id.as_str()));
+        assert_eq!(status_b.label.as_deref(), Some("b"));
+        assert!(status_b.last_exec.is_some());
+
+        // Missing explicit id keeps the structured not-found/exists=false behavior.
+        assert_eq!(
+            manager
+                .exec(Some("sbx-missing"), "true".into(), None, None)
+                .await
+                .unwrap_err()
+                .code(),
+            "SANDBOX_NOT_FOUND"
+        );
+        assert!(!manager.status(Some("sbx-missing")).await.unwrap().exists);
+
+        let destroyed = manager.destroy(Some(&a.sandbox_id)).await.unwrap();
+        assert!(destroyed.existed && destroyed.destroyed);
+        assert_eq!(manager.list().await.unwrap().count, 1);
+        assert!(backend.has_sandbox(&b.sandbox_id));
+
+        // With exactly one active sandbox, omitted sandbox_id works again.
+        let status_single = manager.status(None).await.unwrap();
+        assert_eq!(
+            status_single.sandbox_id.as_deref(),
+            Some(b.sandbox_id.as_str())
+        );
+        let exec_single = manager
+            .exec(None, "echo b".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(exec_single.sandbox_id, b.sandbox_id);
+
+        let destroyed_last = manager.destroy(None).await.unwrap();
+        assert!(destroyed_last.existed && destroyed_last.destroyed);
+        assert_eq!(
+            manager
+                .exec(None, "true".into(), None, None)
+                .await
+                .unwrap_err()
+                .code(),
+            "NO_ACTIVE_SANDBOX"
+        );
+        assert_eq!(
+            manager
+                .exec(Some(&b.sandbox_id), "true".into(), None, None)
+                .await
+                .unwrap_err()
+                .code(),
+            "NO_ACTIVE_SANDBOX"
+        );
+        assert!(!manager.status(None).await.unwrap().exists);
+        assert!(!manager.destroy(None).await.unwrap().existed);
+    }
+
+    #[tokio::test]
+    async fn multi_cwd_and_jobs_are_independent_per_sandbox() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+        });
+        let a = manager.create(Some("a".into()), None).await.unwrap();
+        let b = manager.create(Some("b".into()), None).await.unwrap();
+
+        manager
+            .exec(Some(&a.sandbox_id), "pwd".into(), Some("alpha"), None)
+            .await
+            .unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace/alpha");
+
+        manager
+            .exec(Some(&b.sandbox_id), "pwd".into(), Some("beta"), None)
+            .await
+            .unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace/beta");
+
+        manager
+            .exec(Some(&a.sandbox_id), "pwd".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace/alpha");
+        manager
+            .exec(Some(&b.sandbox_id), "pwd".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace/beta");
+
+        let job_a = manager
+            .start_background(
+                Some(&a.sandbox_id),
+                "sleep 100".into(),
+                None,
+                Some(30),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(job_a.sandbox_id, a.sandbox_id);
+        assert_eq!(
+            manager.jobs(Some(&a.sandbox_id)).await.unwrap().jobs.len(),
+            1
+        );
+        assert!(
+            manager
+                .jobs(Some(&b.sandbox_id))
+                .await
+                .unwrap()
+                .jobs
+                .is_empty()
+        );
+        assert_eq!(
+            manager.jobs(None).await.unwrap_err().code(),
+            "AMBIGUOUS_SANDBOX"
+        );
+
+        let status_a = manager.status(Some(&a.sandbox_id)).await.unwrap();
+        let status_b = manager.status(Some(&b.sandbox_id)).await.unwrap();
+        assert!(status_a.last_exec.is_some());
+        assert!(status_b.last_exec.is_some());
+
+        manager.destroy(Some(&a.sandbox_id)).await.unwrap();
+        assert!(backend.has_sandbox(&b.sandbox_id));
+        assert!(
+            manager
+                .jobs(Some(&b.sandbox_id))
+                .await
+                .unwrap()
+                .jobs
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_idle_expiry_is_per_sandbox_and_list_is_read_only() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+            config.idle_ttl = Duration::from_secs(10);
+            config.max_lifetime = Duration::from_secs(100);
+        });
+        let a = manager.create(Some("a".into()), None).await.unwrap();
+        let b = manager.create(Some("b".into()), None).await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        // Listing must not count as activity and must not extend idle TTL.
+        let listed = manager.list().await.unwrap();
+        assert_eq!(listed.count, 2);
+        // Touch only A.
+        manager
+            .exec(Some(&a.sandbox_id), "true".into(), None, None)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let expired = manager.cleanup_expired().await;
+        assert_eq!(expired.as_deref(), Some(b.sandbox_id.as_str()));
+        assert!(backend.has_sandbox(&a.sandbox_id));
+        assert!(!backend.has_sandbox(&b.sandbox_id));
+        let listed = manager.list().await.unwrap();
+        assert_eq!(listed.count, 1);
+        assert_eq!(listed.sandboxes[0].sandbox_id, a.sandbox_id);
+        let text = manager.metrics().encode().unwrap();
+        assert!(text.contains("sandbox_mcp_active_sandboxes 1"), "{text}");
+        assert!(!text.contains(&format!("sandbox_id=\"{}\"", b.sandbox_id)));
+        assert!(text.contains(&format!("sandbox_id=\"{}\"", a.sandbox_id)));
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let expired = manager.cleanup_expired().await;
+        assert_eq!(expired.as_deref(), Some(a.sandbox_id.as_str()));
+        assert_eq!(manager.list().await.unwrap().count, 0);
+        let text = manager.metrics().encode().unwrap();
+        assert!(text.contains("sandbox_mcp_active_sandboxes 0"), "{text}");
+        assert!(!text.contains(&format!("sandbox_id=\"{}\"", a.sandbox_id)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_max_lifetime_expiry_is_per_sandbox() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+            config.idle_ttl = Duration::from_secs(50);
+            config.max_lifetime = Duration::from_secs(20);
+        });
+        let first = manager.create(None, None).await.unwrap();
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let second = manager.create(None, None).await.unwrap();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        // First is past max lifetime; second is still within it.
+        let expired = manager.cleanup_expired().await;
+        assert_eq!(expired.as_deref(), Some(first.sandbox_id.as_str()));
+        assert!(!backend.has_sandbox(&first.sandbox_id));
+        assert!(backend.has_sandbox(&second.sandbox_id));
+        assert_eq!(manager.list().await.unwrap().count, 1);
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let expired = manager.cleanup_expired().await;
+        assert_eq!(expired.as_deref(), Some(second.sandbox_id.as_str()));
+        assert_eq!(manager.list().await.unwrap().count, 0);
+    }
+
+    #[tokio::test]
+    async fn multi_concurrent_create_respects_capacity() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+        });
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let manager = StdArc::clone(&manager);
+            handles.push(tokio::spawn(
+                async move { manager.create(None, None).await },
+            ));
+        }
+        let mut created_ids = std::collections::HashSet::new();
+        let mut limit_errors = 0;
+        for handle in handles {
+            match handle.await.unwrap() {
+                Ok(output) => {
+                    assert!(output.created);
+                    created_ids.insert(output.sandbox_id);
+                }
+                Err(error) => {
+                    assert_eq!(error.code(), "SANDBOX_LIMIT");
+                    limit_errors += 1;
+                }
+            }
+        }
+        assert_eq!(created_ids.len(), 2);
+        assert_eq!(limit_errors, 6);
+        assert_eq!(backend.create_calls(), 2);
+        assert_eq!(manager.list().await.unwrap().count, 2);
+    }
+
+    #[tokio::test]
+    async fn multi_metrics_track_each_sandbox_and_clear_on_destroy() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+        });
+        let a = manager.create(None, None).await.unwrap();
+        let b = manager.create(None, None).await.unwrap();
+        let text = manager.metrics().encode().unwrap();
+        assert!(text.contains("sandbox_mcp_active_sandboxes 2"), "{text}");
+        assert!(text.contains(&format!("sandbox_id=\"{}\"", a.sandbox_id)));
+        assert!(text.contains(&format!("sandbox_id=\"{}\"", b.sandbox_id)));
+        assert!(text.contains("sandbox_mcp_sandbox_create_total{outcome=\"created\"} 2"));
+
+        manager.destroy(Some(&a.sandbox_id)).await.unwrap();
+        let text = manager.metrics().encode().unwrap();
+        assert!(text.contains("sandbox_mcp_active_sandboxes 1"), "{text}");
+        assert!(!text.contains(&format!("sandbox_id=\"{}\"", a.sandbox_id)));
+        assert!(text.contains(&format!("sandbox_id=\"{}\"", b.sandbox_id)));
+
+        manager.destroy(Some(&b.sandbox_id)).await.unwrap();
+        let text = manager.metrics().encode().unwrap();
+        assert!(text.contains("sandbox_mcp_active_sandboxes 0"), "{text}");
+        assert!(!text.contains(&format!("sandbox_id=\"{}\"", b.sandbox_id)));
+    }
+
+    #[tokio::test]
+    async fn multi_reset_keeps_other_sandboxes_and_shutdown_destroys_all() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+        });
+        let a = manager
+            .create(Some("a".into()), Some(NetworkMode::None))
+            .await
+            .unwrap();
+        let b = manager.create(Some("b".into()), None).await.unwrap();
+        assert_eq!(
+            manager.reset(None).await.unwrap_err().code(),
+            "AMBIGUOUS_SANDBOX"
+        );
+        let fresh_a = manager.reset(Some(&a.sandbox_id)).await.unwrap();
+        assert!(fresh_a.created);
+        assert_ne!(fresh_a.sandbox_id, a.sandbox_id);
+        assert_eq!(fresh_a.label.as_deref(), Some("a"));
+        assert_eq!(fresh_a.network, NetworkMode::None);
+        let list = manager.list().await.unwrap();
+        assert_eq!(list.count, 2);
+        let ids: Vec<_> = list
+            .sandboxes
+            .iter()
+            .map(|entry| entry.sandbox_id.as_str())
+            .collect();
+        assert!(ids.contains(&fresh_a.sandbox_id.as_str()));
+        assert!(ids.contains(&b.sandbox_id.as_str()));
+        assert!(!backend.has_sandbox(&a.sandbox_id));
+        assert!(backend.has_sandbox(&b.sandbox_id));
+
+        manager.shutdown().await;
+        assert!(!backend.has_sandbox(&fresh_a.sandbox_id));
+        assert!(!backend.has_sandbox(&b.sandbox_id));
+        assert_eq!(manager.list().await.unwrap().count, 0);
+        let text = manager.metrics().encode().unwrap();
+        assert!(text.contains("sandbox_mcp_active_sandboxes 0"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn multi_adopt_newest_up_to_capacity_and_delete_excess() {
+        let backend = StdArc::new(FakeBackend::new());
+        let now = OffsetDateTime::now_utc();
+        let newest_time = now - time::Duration::minutes(5);
+        let second_time = now - time::Duration::minutes(10);
+        backend.add_existing_sandbox(ExistingSandbox {
+            pod_name: "sandbox-sbx-new1".into(),
+            sandbox_id: Some("sbx-new1".into()),
+            label: Some("one".into()),
+            network: NetworkMode::None,
+            created_at: Some(newest_time),
+            phase: Some("Pending".into()),
+            terminating: false,
+        });
+        backend.add_existing_sandbox(ExistingSandbox {
+            pod_name: "sandbox-sbx-new2".into(),
+            sandbox_id: Some("sbx-new2".into()),
+            label: Some("two".into()),
+            network: NetworkMode::Public,
+            created_at: Some(second_time),
+            phase: Some("Running".into()),
+            terminating: false,
+        });
+        backend.add_existing_sandbox(ExistingSandbox {
+            pod_name: "sandbox-sbx-old".into(),
+            sandbox_id: Some("sbx-old".into()),
+            label: None,
+            network: NetworkMode::Public,
+            created_at: Some(now - time::Duration::minutes(20)),
+            phase: Some("Running".into()),
+            terminating: false,
+        });
+        backend.add_existing_sandbox(ExistingSandbox {
+            pod_name: "sandbox-sbx-expired".into(),
+            sandbox_id: Some("sbx-expired".into()),
+            label: None,
+            network: NetworkMode::Public,
+            created_at: Some(now - time::Duration::hours(5)),
+            phase: Some("Running".into()),
+            terminating: false,
+        });
+        backend.add_existing_sandbox(ExistingSandbox {
+            pod_name: "sandbox-sbx-term".into(),
+            sandbox_id: Some("sbx-term".into()),
+            label: None,
+            network: NetworkMode::Public,
+            created_at: Some(now - time::Duration::minutes(1)),
+            phase: Some("Running".into()),
+            terminating: true,
+        });
+        backend.add_existing_sandbox(ExistingSandbox {
+            pod_name: "sandbox-malformed".into(),
+            sandbox_id: None,
+            label: None,
+            network: NetworkMode::Public,
+            created_at: Some(now),
+            phase: Some("Running".into()),
+            terminating: false,
+        });
+
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_sandboxes = 2;
+        });
+        let summary = manager.adopt_existing().await.unwrap();
+        assert_eq!(summary.adopted_sandbox_id.as_deref(), Some("sbx-new1"));
+        assert_eq!(summary.adopted_sandbox_ids, vec!["sbx-new1", "sbx-new2"]);
+        assert_eq!(summary.deleted_malformed, 1);
+        assert_eq!(summary.deleted_expired, 1);
+        assert_eq!(summary.deleted_excess, 1);
+        assert_eq!(summary.ignored_terminating, 1);
+        assert!(backend.has_sandbox("sbx-new1"));
+        assert!(backend.has_sandbox("sbx-new2"));
+        assert!(!backend.has_sandbox("sbx-old"));
+        assert!(!backend.has_sandbox("sbx-expired"));
+        assert!(backend.has_sandbox("sbx-term"));
+        assert!(
+            backend
+                .deleted_existing_pods()
+                .contains(&"sandbox-malformed".to_owned())
+        );
+
+        let list = manager.list().await.unwrap();
+        assert_eq!(list.count, 2);
+        let new1 = list
+            .sandboxes
+            .iter()
+            .find(|entry| entry.sandbox_id == "sbx-new1")
+            .unwrap();
+        assert_eq!(new1.label.as_deref(), Some("one"));
+        assert_eq!(new1.network, NetworkMode::None);
+        assert_eq!(new1.phase.as_deref(), Some("Pending"));
+        assert!(new1.adopted);
+        assert!(new1.last_exec.is_none());
+        assert_eq!(new1.created_at, newest_time);
+        let expected_max = newest_time + time::Duration::hours(4);
+        assert!((new1.max_lifetime_expires_at - expected_max).abs() < time::Duration::seconds(5));
+        let idle_left = new1.idle_expires_at - OffsetDateTime::now_utc();
+        assert!(idle_left > time::Duration::minutes(29));
+        assert!(idle_left <= time::Duration::minutes(30));
+
+        let new2 = list
+            .sandboxes
+            .iter()
+            .find(|entry| entry.sandbox_id == "sbx-new2")
+            .unwrap();
+        assert_eq!(new2.label.as_deref(), Some("two"));
+        assert_eq!(new2.network, NetworkMode::Public);
+        assert_eq!(new2.phase.as_deref(), Some("Running"));
+        assert!(new2.adopted);
+        assert_eq!(new2.created_at, second_time);
+
+        manager
+            .exec(Some("sbx-new1"), "true".into(), None, None)
+            .await
+            .unwrap();
+        let status1 = manager.status(Some("sbx-new1")).await.unwrap();
+        let status2 = manager.status(Some("sbx-new2")).await.unwrap();
+        assert!(status1.adopted && status1.last_exec.is_some());
+        assert!(status2.adopted && status2.last_exec.is_none());
+
+        backend.add_orphan("sbx-new1");
+        backend.add_orphan("sbx-new2");
+        backend.add_orphan("sbx-orphan");
+        let deleted = manager.run_orphan_cleanup().await.unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(
+            backend.orphan_ids(),
+            vec!["sbx-new1".to_owned(), "sbx-new2".to_owned()]
+        );
+        assert!(backend.has_sandbox("sbx-new1"));
+        assert!(backend.has_sandbox("sbx-new2"));
+    }
+
+    #[tokio::test]
+    async fn max_one_list_and_ambiguous_never_triggers() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager(StdArc::clone(&backend));
+        let created = manager.create(Some("solo".into()), None).await.unwrap();
+        let list = manager.list().await.unwrap();
+        assert_eq!(list.count, 1);
+        assert_eq!(list.max_sandboxes, 1);
+        assert_eq!(list.sandboxes[0].sandbox_id, created.sandbox_id);
+        assert_eq!(list.sandboxes[0].label.as_deref(), Some("solo"));
+
+        let existing = manager.create(None, None).await.unwrap();
+        assert!(!existing.created);
+        assert_eq!(existing.sandbox_id, created.sandbox_id);
+        let status = manager.status(None).await.unwrap();
+        assert_eq!(
+            status.sandbox_id.as_deref(),
+            Some(created.sandbox_id.as_str())
+        );
+        assert_eq!(backend.create_calls(), 1);
     }
 }

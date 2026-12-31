@@ -34,7 +34,9 @@ mcp_bundles = ["personal_sandbox"]
 # <server_name>__<tool_name>. Adjust to your policy; sandbox_exec allows
 # arbitrary commands inside the sandbox by design, sandbox_reset destroys the
 # workspace contents, and sandbox_create defaults to network = "public"
-# (pass network = "none" for no egress at all, including DNS).
+# (pass network = "none" for no egress at all, including DNS). With
+# SANDBOX_MCP_MAX_SANDBOXES > 1 pass sandbox_id to tools when multiple
+# sandboxes are active (sandbox_list shows the active sandboxes).
 [risk_profiles.default]
 auto_approve = [
   "sandbox_personal__sandbox_create",
@@ -42,6 +44,7 @@ auto_approve = [
   "sandbox_personal__sandbox_upload",
   "sandbox_personal__sandbox_download",
   "sandbox_personal__sandbox_status",
+  "sandbox_personal__sandbox_list",
   "sandbox_personal__sandbox_extend",
   "sandbox_personal__sandbox_reset",
   "sandbox_personal__sandbox_destroy",

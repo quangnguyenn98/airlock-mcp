@@ -82,7 +82,7 @@ impl Metrics {
         let sandbox_idle_expires_timestamp_seconds = GaugeVec::new(
             Opts::new(
                 METRIC_SANDBOX_IDLE_EXPIRES_TIMESTAMP_SECONDS,
-                "Unix timestamp when the active sandbox's idle TTL expires",
+                "Unix timestamp when each active sandbox's idle TTL expires",
             ),
             &["sandbox_id"],
         )

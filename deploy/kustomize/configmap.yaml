@@ -23,6 +23,9 @@ data:
   SANDBOX_MCP_MAX_OUTPUT_BYTES: "262144"
   SANDBOX_MCP_MAX_FILE_BYTES: "2097152"
   SANDBOX_MCP_MAX_JOBS: "8"
+  # Maximum concurrently active sandboxes (1..=16). Raise together with the
+  # sandbox-workloads ResourceQuota (pods = max_sandboxes + 1 headroom).
+  SANDBOX_MCP_MAX_SANDBOXES: "1"
   SANDBOX_MCP_MAX_REQUEST_BYTES: "8388608"
   SANDBOX_MCP_CREATE_TIMEOUT_SECS: "90"
   SANDBOX_MCP_CPU_REQUEST: "100m"

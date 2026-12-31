@@ -7,7 +7,12 @@ metadata:
     app.kubernetes.io/name: sandbox-mcp-sandbox
 spec:
   hard:
-    # One active sandbox plus headroom for a terminating pod during replacement.
+    # Capacity formula for SANDBOX_MCP_MAX_SANDBOXES=N:
+    #   pods = N + 1 (headroom for a terminating pod during replacement/destroy)
+    #   CPU/memory/ephemeral-storage = (N + 1) * per-sandbox limit
+    # The base defaults to N=1: 2 pods, 4 CPU, 4Gi memory, 12Gi ephemeral.
+    # For N>1 scale these values together with SANDBOX_MCP_MAX_SANDBOXES; see
+    # deploy/overlays/example/patch-max-sandboxes.yaml for an example.
     pods: "2"
     requests.cpu: "4"
     requests.memory: 4Gi

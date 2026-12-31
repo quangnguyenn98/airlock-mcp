@@ -21,3 +21,6 @@ images:
 patches:
   - path: patch-network-egress.yaml
   - path: patch-sandbox-image.yaml
+  # Optional multi-sandbox example (max_sandboxes=4): add
+  # - path: patch-max-sandboxes.yaml
+  # and keep its ResourceQuota aligned (pods = max_sandboxes + 1).

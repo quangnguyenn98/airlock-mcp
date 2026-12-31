@@ -33,9 +33,12 @@ is a template overlay for them.
   `preemptionPolicy: Never`) so sandboxes cannot preempt production pods.
 - **ServiceAccount/Role/RoleBinding** scoped to `sandbox-workloads` only:
   pods get/list/watch/create/delete, pods/exec create/get, pods/log get.
-- **ResourceQuota** (`pods: 2`, CPU/memory/ephemeral-storage caps aligned with
-  two sandbox pods) and **LimitRange** (default/max 2 CPU, 2 GiB memory, 6 GiB
-  ephemeral-storage).
+- **ResourceQuota** for the default `SANDBOX_MCP_MAX_SANDBOXES=1`: `pods: "2"`
+  (`max_sandboxes + 1` for terminating headroom) and aggregate CPU, memory, and
+  ephemeral-storage caps aligned with `(max_sandboxes + 1)` sandbox pods, plus
+  **LimitRange** (default/max 2 CPU, 2 GiB memory, 6 GiB ephemeral-storage).
+  For `max_sandboxes > 1`, scale the quota together with the ConfigMap value;
+  see the optional `deploy/overlays/example/patch-max-sandboxes.yaml` example.
 - **ValidatingAdmissionPolicy + Binding** (fail closed, `validationActions:
   [Deny]`) on Pod `CREATE` and `UPDATE` in `sandbox-workloads`. It requires
   `runtimeClassName: gvisor`, `automountServiceAccountToken: false`,
@@ -76,14 +79,15 @@ is a template overlay for them.
 
 ## Notes and caveats
 
-- **Single replica only.** The active sandbox slot and TTL timers are in
-  process memory. Scaling the Deployment above one replica can create two
-  active sandboxes; the ResourceQuota allows two pods only to give headroom for
-  a terminating pod during replacement. On restart, the server re-adopts the
-  newest surviving labeled Pending/Running sandbox pod (preserving id, label,
-  network label, and pod-creation-anchored hard lifetime) and deletes older or
-  malformed labeled pods; keep the `sandbox-workloads` namespace dedicated to
-  this server.
+- **Single replica only.** The active sandbox map (`SANDBOX_MCP_MAX_SANDBOXES`,
+  default 1, max 16) and per-sandbox TTL timers are in process memory. Scaling
+  the Deployment above one replica multiplies the number of active sandboxes;
+  the ResourceQuota allows `max_sandboxes + 1` pods only to give headroom for a
+  terminating pod during replacement/destroy. On restart, the server re-adopts
+  up to `max_sandboxes` newest surviving labeled Pending/Running sandbox pods
+  (preserving each id, label, network label, and pod-creation-anchored hard
+  lifetime) and deletes older excess, expired, or malformed labeled pods; keep
+  the `sandbox-workloads` namespace dedicated to this server.
 - **Kubelet probes vs. ingress NetworkPolicy.** Some CNIs evaluate node-originated
   probe traffic against NetworkPolicy. If `/healthz` probes fail after applying,
   add an ingress rule on port 8080 allowing your node CIDR.

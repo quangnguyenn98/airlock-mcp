@@ -39,6 +39,14 @@ It shows the minimum changes needed on top of the base in `deploy/kustomize/`.
 6. **Node placement**: if only some nodes have the gVisor `runsc` handler,
    add a `nodeSelector` to the `RuntimeClass` `gvisor` or to the sandbox pods.
 
+7. **Multi-sandbox concurrency (optional)**: the base sets
+   `SANDBOX_MCP_MAX_SANDBOXES: "1"` and a quota for one active sandbox plus one
+   terminating pod (`pods: "2"`). To allow more concurrent sandboxes, add
+   `patch-max-sandboxes.yaml` to the `patches` list in `kustomization.yaml` and
+   adjust both `SANDBOX_MCP_MAX_SANDBOXES` and the ResourceQuota there. Keep
+   `pods = max_sandboxes + 1` and scale aggregate CPU/memory/ephemeral-storage
+   as `(max_sandboxes + 1) * per-sandbox limit` (the example uses 4).
+
 Apply with:
 
 ```sh

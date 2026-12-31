@@ -625,14 +625,14 @@ impl SandboxBackend for FakeBackend {
 
     async fn cleanup_orphans(
         &self,
-        active_sandbox_id: Option<&str>,
+        active_sandbox_ids: &[String],
     ) -> Result<Vec<String>, BackendError> {
         let mut state = self.state.lock().unwrap();
         state.cleanup_calls += 1;
         let mut deleted: Vec<String> = state
             .orphans
             .iter()
-            .filter(|id| Some(id.as_str()) != active_sandbox_id)
+            .filter(|id| !active_sandbox_ids.iter().any(|active| active == *id))
             .cloned()
             .collect();
         deleted.sort();

@@ -414,10 +414,10 @@ pub trait SandboxBackend: Send + Sync {
         }
     }
 
-    /// Delete all managed sandboxes except `active_sandbox_id` (crash recovery).
-    /// Returns the ids that were deleted.
+    /// Delete all managed sandboxes except those in `active_sandbox_ids`
+    /// (crash recovery). Returns the ids that were deleted.
     async fn cleanup_orphans(
         &self,
-        active_sandbox_id: Option<&str>,
+        active_sandbox_ids: &[String],
     ) -> Result<Vec<String>, BackendError>;
 }

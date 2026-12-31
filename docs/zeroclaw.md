@@ -20,12 +20,19 @@ With ZeroClaw v0.9.1's `transport = "http"` client:
   Accepted` with an empty body, which the client accepts.
 - If a session is stale (server restart or session timeout), the server answers
   `404` and the client resets its session and re-initializes.
-- MCP session ids are connection-level, not per conversation, so `sandbox-mcp`
-  keeps a single active sandbox slot shared by all sessions; pass `sandbox_id`
-  when you have one and destroy it when the task is done. Across a server
-  restart the client can re-initialize its MCP session and keep using the same
-  `sandbox_id`; `sandbox_status` reports `adopted: true` for a re-adopted
-  sandbox (`last_exec` is null until the next exec).
+- MCP session ids are connection-level, not per conversation, so all sessions
+  share the server's active sandbox map. `SANDBOX_MCP_MAX_SANDBOXES` defaults
+  to `1` (single active sandbox; `sandbox_create` returns it with
+  `created=false`); values `2..=16` let each `sandbox_create` add a new sandbox
+  up to capacity (`SANDBOX_LIMIT` when full). When one sandbox is active,
+  tools may omit `sandbox_id`; when multiple are active, always pass
+  `sandbox_id` (omitting it returns `AMBIGUOUS_SANDBOX` with the active count
+  and ids), use `sandbox_list` to enumerate active sandboxes, and destroy
+  sandboxes when tasks finish. Across a server restart the client can
+  re-initialize its MCP session and keep using the same `sandbox_id`;
+  `sandbox_status` reports `adopted: true` for a re-adopted sandbox
+  (`last_exec` is null until the next exec), and up to `max_sandboxes` newest
+  surviving sandboxes are re-adopted.
 - `sandbox_create` accepts `network: "public"` (default; DNS and public
   internet with private/metadata ranges blocked) or `network: "none"` (no
   egress at all, including DNS). The mode is immutable for the sandbox
@@ -94,6 +101,7 @@ auto_approve = [
   "sandbox_personal__sandbox_upload",
   "sandbox_personal__sandbox_download",
   "sandbox_personal__sandbox_status",
+  "sandbox_personal__sandbox_list",
   "sandbox_personal__sandbox_extend",
   "sandbox_personal__sandbox_reset",
   "sandbox_personal__sandbox_destroy",
@@ -141,5 +149,5 @@ Any MCP Streamable HTTP client that supports custom headers works:
 
 The server name is chosen by the client; the tools are always
 `sandbox_create`, `sandbox_exec`, `sandbox_upload`, `sandbox_download`,
-`sandbox_status`, `sandbox_extend`, `sandbox_reset`, `sandbox_destroy`,
-`sandbox_ls`, `sandbox_jobs`, and `sandbox_kill`.
+`sandbox_status`, `sandbox_list`, `sandbox_extend`, `sandbox_reset`,
+`sandbox_destroy`, `sandbox_ls`, `sandbox_jobs`, and `sandbox_kill`.
