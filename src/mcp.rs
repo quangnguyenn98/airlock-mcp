@@ -1,11 +1,13 @@
 //! MCP tool surface implemented with `rmcp`.
 //!
-//! Six tools are exposed: `sandbox_create`, `sandbox_exec`, `sandbox_upload`,
-//! `sandbox_download`, `sandbox_status`, and `sandbox_destroy`. Inputs are
-//! described with JSON Schema generated from `serde`/`schemars` types. Tool
-//! errors are returned as `isError: true` results with structured JSON so the
-//! model can see and correct them.
+//! Nine tools are exposed: `sandbox_create`, `sandbox_exec`, `sandbox_upload`,
+//! `sandbox_download`, `sandbox_status`, `sandbox_destroy`, `sandbox_ls`,
+//! `sandbox_jobs`, and `sandbox_kill`. Inputs are described with JSON Schema
+//! generated from `serde`/`schemars` types. Tool errors are returned as
+//! `isError: true` results with structured JSON so the model can see and
+//! correct them.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rmcp::{
@@ -22,7 +24,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::manager::{DownloadOutput, ManagerError, SandboxManager, TransferEncoding};
+use crate::manager::{DownloadOutput, ExecOptions, ManagerError, SandboxManager, TransferEncoding};
 
 pub const TOOL_CREATE: &str = "sandbox_create";
 pub const TOOL_EXEC: &str = "sandbox_exec";
@@ -30,15 +32,21 @@ pub const TOOL_UPLOAD: &str = "sandbox_upload";
 pub const TOOL_DOWNLOAD: &str = "sandbox_download";
 pub const TOOL_STATUS: &str = "sandbox_status";
 pub const TOOL_DESTROY: &str = "sandbox_destroy";
+pub const TOOL_LS: &str = "sandbox_ls";
+pub const TOOL_JOBS: &str = "sandbox_jobs";
+pub const TOOL_KILL: &str = "sandbox_kill";
 
 const INSTRUCTIONS: &str = "Tools for running untrusted code in an isolated gVisor sandbox on Kubernetes. \
-Call sandbox_create before sandbox_exec/upload/download. Only one sandbox is active at a time; pass \
-sandbox_id when you have one, otherwise the active sandbox is used. Files live under /workspace and \
-persist across calls until the sandbox is destroyed or its idle/max lifetime expires. Commands run as \
+Call sandbox_create before sandbox_exec/upload/download/ls/jobs/kill. Only one sandbox is active at a \
+time; pass sandbox_id when you have one, otherwise the active sandbox is used. Files live under /workspace \
+and persist across calls until the sandbox is destroyed or its idle/max lifetime expires. Commands run as \
 root inside the sandbox, but the sandbox has no credentials, no host mounts, and no access to private \
-cluster networks; do not place secrets in it. Binary files downloaded with sandbox_download return an \
-MCP embedded resource blob so clients can materialize them as attachments without base64 entering the \
-model context.";
+cluster networks; do not place secrets in it. sandbox_exec accepts per-call env vars (not HOME/TMPDIR/PATH), \
+remembers the last explicit cwd per sandbox, and can run detached background jobs (sandbox_jobs lists them, \
+sandbox_kill terminates them; jobs do not keep the sandbox alive and die with it). Truncated exec output \
+returns a log_path under the workspace; sandbox_download supports offset/length slices; sandbox_ls lists \
+workspace directories. Binary files downloaded with sandbox_download return an MCP embedded resource blob \
+so clients can materialize them as attachments without base64 entering the model context.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -56,12 +64,22 @@ struct ExecArgs {
     /// Shell command executed as `bash -lc <command>` in a fresh shell.
     command: String,
     /// Working directory under `/workspace` (absolute `/workspace/...` or
-    /// relative). Defaults to `/workspace`. Escapes outside `/workspace` are
-    /// rejected.
+    /// relative to the sandbox's remembered cwd). Omit to reuse the last
+    /// successfully used explicit cwd (default `/workspace`). Escapes outside
+    /// `/workspace` are rejected.
     cwd: Option<String>,
     /// Timeout in seconds. Defaults to the server default (120s) and must not
-    /// exceed the server maximum (600s).
+    /// exceed the server maximum (600s). For background jobs, omitted means
+    /// run until the sandbox is destroyed.
     timeout: Option<u64>,
+    /// Extra environment variables for this call only. Maximum 64 variables
+    /// and 32 KiB total; names match `[A-Za-z_][A-Za-z0-9_]*`; values must not
+    /// contain NUL; HOME, TMPDIR, and PATH are reserved and rejected.
+    env: Option<BTreeMap<String, String>>,
+    /// When true, start the command detached and return job metadata instead
+    /// of waiting for output. Default false.
+    #[serde(default)]
+    background: bool,
 }
 
 /// Encoding for `sandbox_upload` content.
@@ -113,6 +131,42 @@ struct DownloadArgs {
     sandbox_id: Option<String>,
     /// File path relative to `/workspace`. Symlink escapes are rejected.
     path: String,
+    /// Byte offset to start reading from (default 0). Must not exceed the file
+    /// size; offset equal to the file size returns an empty slice.
+    offset: Option<u64>,
+    /// Number of bytes to return, `1..=max_file_bytes`. Omitted reads up to
+    /// `max_file_bytes` from offset. A full download with no offset or length
+    /// keeps the total-file size cap.
+    length: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LsArgs {
+    /// Sandbox to use. Optional when a single sandbox is active.
+    sandbox_id: Option<String>,
+    /// Directory path relative to `/workspace` (default workspace root).
+    /// Absolute paths, traversal, and symlink escapes are rejected.
+    path: Option<String>,
+    /// Include size, mode, and mtime metadata for each entry.
+    #[serde(default)]
+    long: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JobsArgs {
+    /// Sandbox to use. Optional when a single sandbox is active.
+    sandbox_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct KillArgs {
+    /// Sandbox to use. Optional when a single sandbox is active.
+    sandbox_id: Option<String>,
+    /// Background job id returned by `sandbox_exec` with background=true.
+    job_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -182,6 +236,9 @@ impl McpHandler {
         let download_schema = schema_for_input::<DownloadArgs>().expect("download schema");
         let status_schema = schema_for_input::<StatusArgs>().expect("status schema");
         let destroy_schema = schema_for_input::<DestroyArgs>().expect("destroy schema");
+        let ls_schema = schema_for_input::<LsArgs>().expect("ls schema");
+        let jobs_schema = schema_for_input::<JobsArgs>().expect("jobs schema");
+        let kill_schema = schema_for_input::<KillArgs>().expect("kill schema");
 
         vec![
             Tool::new(
@@ -205,11 +262,16 @@ The sandbox starts empty and is destroyed automatically on expiry or via sandbox
                 TOOL_EXEC,
                 format!(
                     "Run a command inside the active sandbox as `bash -lc <command>` in a fresh shell. \
-The working directory defaults to /workspace and files persist between calls. Commands run as root \
-inside gVisor but the sandbox has no credentials, PVC, or cluster-network access. Combined stdout+stderr \
-returned is capped at {max_output_kib} KiB with a truncation marker. Default timeout {default_timeout}s, \
-maximum {max_timeout}s; timed-out commands are killed. Returns exit_code, duration_ms, stdout, stderr, \
-timed_out, and truncated."
+The working directory defaults to the sandbox's remembered cwd (initially /workspace); explicit cwd \
+values are remembered after a successful exec and relative paths resolve against the remembered cwd. \
+Optional env adds variables for this call only (max 64 vars / 32 KiB; HOME, TMPDIR, PATH are reserved). \
+Files persist between calls. Commands run as root inside gVisor but the sandbox has no credentials, PVC, \
+or cluster-network access. Combined stdout+stderr returned is capped at {max_output_kib} KiB with a \
+truncation marker; when truncated the full combined output is saved under /workspace/.airlock/exec and \
+returned as log_path. Default timeout {default_timeout}s, maximum {max_timeout}s; timed-out commands are \
+killed. With background=true the command starts detached (same cwd/env; timeout omitted runs until the \
+sandbox is destroyed) and returns job_id, pid, log_path, started_at, and timeout_seconds; background jobs \
+do not extend idle TTL. Returns exit_code, duration_ms, stdout, stderr, timed_out, and truncated."
                 ),
                 exec_schema,
             )
@@ -228,12 +290,16 @@ binary data. Returns the path, decoded size, and encoding."
             Tool::new(
                 TOOL_DOWNLOAD,
                 format!(
-                    "Read a file under /workspace from the active sandbox. Maximum file size {max_file_kib} KiB. \
-Symlink and path escapes are rejected. Text files return JSON text with fields sandbox_id, path, \
-size_bytes, encoding='text', and content. Binary files return a metadata JSON text block \
-(sandbox_id, path, size_bytes, encoding='base64', mime_type, resource_uri) plus an MCP embedded \
-resource blob (type 'resource') carrying the file bytes as base64 so clients that materialize \
-embedded resources can save it directly as an attachment."
+                    "Read a file under /workspace from the active sandbox. Maximum {max_file_kib} KiB per call. \
+Optional offset (default 0) and length (1..={max_file_kib} KiB) return a byte slice even when the whole \
+file is larger; offset past the file size returns OUT_OF_RANGE and offset equal to the file size returns \
+an empty slice. A full download with no offset or length keeps the total-file size cap. Symlink and path \
+escapes are rejected. Responses include offset, length, total_bytes, and eof. Text files return JSON text \
+with sandbox_id, path, size_bytes, encoding='text', content, offset, length, total_bytes, and eof. Binary \
+files return a metadata JSON text block (sandbox_id, path, size_bytes, encoding='base64', mime_type, \
+resource_uri, offset, length, total_bytes, eof) plus an MCP embedded resource blob (type 'resource') \
+carrying the returned slice as base64 so clients that materialize embedded resources can save it directly \
+as an attachment."
                 ),
                 download_schema,
             )
@@ -249,10 +315,37 @@ truncation)."
             .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true)),
             Tool::new(
                 TOOL_DESTROY,
-                "Immediately delete the active sandbox pod and all processes and files in it. Idempotent: \
-returns existed=false, destroyed=false when no matching sandbox is active."
+                "Immediately delete the active sandbox pod and all processes, background jobs, and files in \
+it. Idempotent: returns existed=false, destroyed=false when no matching sandbox is active."
                     .to_owned(),
                 destroy_schema,
+            )
+            .with_annotations(ToolAnnotations::new().destructive(true).idempotent(true)),
+            Tool::new(
+                TOOL_LS,
+                "List a directory under /workspace in the active sandbox (default workspace root). Paths are \
+relative to /workspace; absolute paths, traversal, and symlink escapes are rejected. Returns up to 1000 \
+entries with name and type, plus truncated=true when capped. long=true adds size, mode, and mtime."
+                    .to_owned(),
+                ls_schema,
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true)),
+            Tool::new(
+                TOOL_JOBS,
+                "List tracked background jobs for the active sandbox. Returns job_id, pid, status \
+(\"running\" or \"exited\"), exit_code when finished, log_path, bounded command_preview, started_at, \
+and timeout_seconds. Polling sandbox_jobs counts as sandbox activity; background jobs themselves do not \
+extend idle TTL and die when the sandbox is destroyed."
+                    .to_owned(),
+                jobs_schema,
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true)),
+            Tool::new(
+                TOOL_KILL,
+                "Terminate a background job's process group (TERM then KILL). Idempotent: an already-exited job \
+returns a clean result with killed=false, and a missing job returns JOB_NOT_FOUND."
+                    .to_owned(),
+                kill_schema,
             )
             .with_annotations(ToolAnnotations::new().destructive(true).idempotent(true)),
         ]
@@ -270,13 +363,30 @@ returns existed=false, destroyed=false when no matching sandbox is active."
                 if args.command.trim().is_empty() {
                     return Err(ToolFailure::invalid("command must not be empty"));
                 }
+                let env = args.env.unwrap_or_default();
+                if args.background {
+                    let output = self
+                        .manager
+                        .start_background(
+                            args.sandbox_id.as_deref(),
+                            args.command,
+                            args.cwd.as_deref(),
+                            args.timeout,
+                            env,
+                        )
+                        .await?;
+                    return to_value(&output);
+                }
                 let output = self
                     .manager
-                    .exec(
+                    .exec_with_options(
                         args.sandbox_id.as_deref(),
                         args.command,
-                        args.cwd.as_deref(),
-                        args.timeout,
+                        ExecOptions {
+                            cwd: args.cwd,
+                            timeout_secs: args.timeout,
+                            env,
+                        },
                     )
                     .await?;
                 to_value(&output)
@@ -302,7 +412,12 @@ returns existed=false, destroyed=false when no matching sandbox is active."
                 let args: DownloadArgs = parse_args(args)?;
                 let output = self
                     .manager
-                    .download(args.sandbox_id.as_deref(), &args.path)
+                    .download_with_range(
+                        args.sandbox_id.as_deref(),
+                        &args.path,
+                        args.offset,
+                        args.length,
+                    )
                     .await?;
                 to_value(&output)
             }
@@ -314,6 +429,27 @@ returns existed=false, destroyed=false when no matching sandbox is active."
             TOOL_DESTROY => {
                 let args: DestroyArgs = parse_args(args)?;
                 let output = self.manager.destroy(args.sandbox_id.as_deref()).await?;
+                to_value(&output)
+            }
+            TOOL_LS => {
+                let args: LsArgs = parse_args(args)?;
+                let output = self
+                    .manager
+                    .ls(args.sandbox_id.as_deref(), args.path.as_deref(), args.long)
+                    .await?;
+                to_value(&output)
+            }
+            TOOL_JOBS => {
+                let args: JobsArgs = parse_args(args)?;
+                let output = self.manager.jobs(args.sandbox_id.as_deref()).await?;
+                to_value(&output)
+            }
+            TOOL_KILL => {
+                let args: KillArgs = parse_args(args)?;
+                let output = self
+                    .manager
+                    .kill_job(args.sandbox_id.as_deref(), &args.job_id)
+                    .await?;
                 to_value(&output)
             }
             other => Err(ToolFailure {
@@ -387,6 +523,10 @@ fn download_response(output: DownloadOutput) -> CallToolResponse {
             "encoding": output.encoding,
             "mime_type": mime_type,
             "resource_uri": resource_uri,
+            "offset": output.offset,
+            "length": output.length,
+            "total_bytes": output.total_bytes,
+            "eof": output.eof,
         });
         let resource =
             ResourceContents::blob(output.content, &resource_uri).with_mime_type(mime_type);
@@ -447,7 +587,15 @@ impl ServerHandler for McpHandler {
         let name = request.name.as_ref();
         if !matches!(
             name,
-            TOOL_CREATE | TOOL_EXEC | TOOL_UPLOAD | TOOL_DOWNLOAD | TOOL_STATUS | TOOL_DESTROY
+            TOOL_CREATE
+                | TOOL_EXEC
+                | TOOL_UPLOAD
+                | TOOL_DOWNLOAD
+                | TOOL_STATUS
+                | TOOL_DESTROY
+                | TOOL_LS
+                | TOOL_JOBS
+                | TOOL_KILL
         ) {
             return Err(McpError::invalid_params(
                 format!("unknown tool: {name}"),
@@ -461,7 +609,12 @@ impl ServerHandler for McpHandler {
             match parse_args::<DownloadArgs>(args) {
                 Ok(args) => match self
                     .manager
-                    .download(args.sandbox_id.as_deref(), &args.path)
+                    .download_with_range(
+                        args.sandbox_id.as_deref(),
+                        &args.path,
+                        args.offset,
+                        args.length,
+                    )
                     .await
                 {
                     Ok(output) => download_response(output),
@@ -498,6 +651,7 @@ mod tests {
             exec_max_timeout: Duration::from_secs(600),
             max_output_bytes: 262_144,
             max_file_bytes: 2 * 1024 * 1024,
+            max_jobs: 8,
             limits: ResourceLimits::default(),
         };
         let metrics = Arc::new(Metrics::new().unwrap());
@@ -531,7 +685,10 @@ mod tests {
                 TOOL_UPLOAD,
                 TOOL_DOWNLOAD,
                 TOOL_STATUS,
-                TOOL_DESTROY
+                TOOL_DESTROY,
+                TOOL_LS,
+                TOOL_JOBS,
+                TOOL_KILL
             ]
         );
         for tool in &tools {
@@ -550,8 +707,25 @@ mod tests {
             .unwrap()
             .as_object()
             .unwrap();
-        for field in ["sandbox_id", "command", "cwd", "timeout"] {
+        for field in [
+            "sandbox_id",
+            "command",
+            "cwd",
+            "timeout",
+            "env",
+            "background",
+        ] {
             assert!(properties.contains_key(field), "missing {field}");
+        }
+        let download = tools.iter().find(|t| t.name == TOOL_DOWNLOAD).unwrap();
+        let download_props = download
+            .input_schema
+            .get("properties")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        for field in ["sandbox_id", "path", "offset", "length"] {
+            assert!(download_props.contains_key(field), "missing {field}");
         }
         assert!(exec.description.as_ref().unwrap().contains("600"));
         let upload = tools.iter().find(|t| t.name == TOOL_UPLOAD).unwrap();
@@ -700,6 +874,10 @@ mod tests {
             size_bytes: 5,
             encoding: "text".into(),
             content: "hello".into(),
+            offset: 0,
+            length: 5,
+            total_bytes: 5,
+            eof: true,
         });
         let CallToolResponse::Complete(result) = response else {
             panic!("expected complete result");
@@ -719,6 +897,10 @@ mod tests {
             size_bytes: 12,
             encoding: "base64".into(),
             content: "aGVsbG8gd29ybGQh".into(),
+            offset: 0,
+            length: 12,
+            total_bytes: 12,
+            eof: true,
         });
         let CallToolResponse::Complete(result) = response else {
             panic!("expected complete result");
@@ -734,6 +916,10 @@ mod tests {
         assert_eq!(metadata["encoding"], "base64");
         assert_eq!(metadata["mime_type"], "video/mp4");
         assert_eq!(metadata["resource_uri"], "sandbox://sbx-1/clips/demo.mp4");
+        assert_eq!(metadata["offset"], 0);
+        assert_eq!(metadata["length"], 12);
+        assert_eq!(metadata["total_bytes"], 12);
+        assert_eq!(metadata["eof"], true);
         assert!(metadata.get("content").is_none());
 
         let resource = result.content[1].as_resource().unwrap();

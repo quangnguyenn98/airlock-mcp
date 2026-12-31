@@ -125,6 +125,7 @@ async fn run() -> Result<()> {
         max_lifetime_seconds = config.max_lifetime_secs,
         max_output_bytes = config.max_output_bytes,
         max_file_bytes = config.max_file_bytes,
+        max_jobs = config.max_jobs,
         "sandbox-mcp server started"
     );
 

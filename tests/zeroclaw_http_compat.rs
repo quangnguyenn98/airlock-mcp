@@ -21,6 +21,7 @@ const TOKEN: &str = "integration-test-token-0123456789";
 struct TestServer {
     base_url: String,
     backend: Arc<FakeBackend>,
+    metrics: Arc<Metrics>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -40,10 +41,11 @@ async fn spawn_server() -> TestServer {
         exec_max_timeout: Duration::from_secs(600),
         max_output_bytes: 262_144,
         max_file_bytes: 2 * 1024 * 1024,
+        max_jobs: 8,
         limits: ResourceLimits::default(),
     };
     let metrics = Arc::new(Metrics::new().unwrap());
-    let manager = SandboxManager::new(Arc::clone(&backend) as _, config, metrics);
+    let manager = SandboxManager::new(Arc::clone(&backend) as _, config, Arc::clone(&metrics));
     let app = build_router(
         manager,
         BearerToken::new(TOKEN).unwrap(),
@@ -59,6 +61,7 @@ async fn spawn_server() -> TestServer {
     TestServer {
         base_url: format!("http://{addr}"),
         backend,
+        metrics,
         handle,
     }
 }
@@ -240,7 +243,10 @@ async fn zeroclaw_http_transport_handshake_and_tool_flow() {
             "sandbox_upload",
             "sandbox_download",
             "sandbox_status",
-            "sandbox_destroy"
+            "sandbox_destroy",
+            "sandbox_ls",
+            "sandbox_jobs",
+            "sandbox_kill"
         ]
     );
     for tool in tools {
@@ -398,6 +404,531 @@ async fn zeroclaw_http_transport_handshake_and_tool_flow() {
     .await;
     assert!(is_error);
     assert_eq!(error_payload["error"]["code"], "INVALID_ARGUMENTS");
+}
+
+#[tokio::test]
+async fn v040_exec_ergonomics_jobs_slicing_ls_and_metrics() {
+    let server = spawn_server().await;
+    let client = Client::new();
+    let url = format!("{}/mcp", server.base_url);
+
+    let (status, headers, body) = post(
+        &client,
+        &url,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "zeroclaw", "version": "0.9.1"}
+            }
+        }),
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = headers
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .expect("Mcp-Session-Id header")
+        .to_owned();
+    let (status, _, body) = post(
+        &client,
+        &url,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        Some(&session),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let (is_error, created) = tool_call(
+        &client,
+        &url,
+        &session,
+        2,
+        "sandbox_create",
+        json!({"label": "v040"}),
+    )
+    .await;
+    assert!(!is_error);
+    let sandbox_id = created["sandbox_id"].as_str().unwrap().to_owned();
+
+    // env and remembered cwd.
+    server.backend.push_exec_result(Ok(ExecResult {
+        exit_code: Some(0),
+        stdout: b"one\n".to_vec(),
+        stderr: Vec::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        timed_out: false,
+        duration: Duration::from_millis(3),
+    }));
+    let (is_error, executed) = tool_call(
+        &client,
+        &url,
+        &session,
+        3,
+        "sandbox_exec",
+        json!({"command": "pwd", "cwd": "work", "env": {"FOO": "bar"}, "timeout": 10}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(executed["stdout"], "one\n");
+    let recorded = server.backend.last_exec().unwrap();
+    assert_eq!(recorded.cwd, "/workspace/work");
+    assert_eq!(recorded.env.get("FOO").map(String::as_str), Some("bar"));
+
+    let (is_error, _) = tool_call(
+        &client,
+        &url,
+        &session,
+        4,
+        "sandbox_exec",
+        json!({"command": "pwd"}),
+    )
+    .await;
+    assert!(!is_error);
+    let recorded = server.backend.last_exec().unwrap();
+    assert_eq!(recorded.cwd, "/workspace/work");
+    assert!(recorded.env.is_empty());
+
+    let (is_error, reserved) = tool_call(
+        &client,
+        &url,
+        &session,
+        5,
+        "sandbox_exec",
+        json!({"command": "true", "env": {"HOME": "/tmp"}}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(reserved["error"]["code"], "INVALID_ARGUMENTS");
+
+    // Truncation persists the full combined output inside the sandbox.
+    let big = vec![b'x'; 262_144 + 10];
+    server.backend.push_exec_result(Ok(ExecResult {
+        exit_code: Some(0),
+        stdout: big.clone(),
+        stderr: b"ERR".to_vec(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        timed_out: false,
+        duration: Duration::from_millis(5),
+    }));
+    let (is_error, truncated) = tool_call(
+        &client,
+        &url,
+        &session,
+        6,
+        "sandbox_exec",
+        json!({"command": "yes x | head -c 300000"}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(truncated["truncated"], true);
+    let log_path = truncated["log_path"].as_str().expect("log_path").to_owned();
+    assert!(log_path.starts_with(".airlock/exec/"), "{log_path}");
+    let (is_error, full_log) = tool_call(
+        &client,
+        &url,
+        &session,
+        7,
+        "sandbox_download",
+        json!({"path": log_path}),
+    )
+    .await;
+    assert!(!is_error);
+    let full_content = full_log["content"].as_str().unwrap();
+    assert_eq!(full_content.len(), big.len() + 3);
+    assert!(full_content.ends_with("ERR"));
+    assert_eq!(full_log["total_bytes"], (big.len() + 3) as u64);
+    assert_eq!(full_log["eof"], true);
+
+    // Background jobs: start, list, metadata, kill, idempotency, missing.
+    let (is_error, started) = tool_call(
+        &client,
+        &url,
+        &session,
+        8,
+        "sandbox_exec",
+        json!({
+            "command": "sleep 100",
+            "cwd": "work",
+            "env": {"JOB_ENV": "yes"},
+            "timeout": 30,
+            "background": true
+        }),
+    )
+    .await;
+    assert!(!is_error, "{started}");
+    assert_eq!(started["background"], true);
+    assert_eq!(started["sandbox_id"], sandbox_id);
+    let job_id = started["job_id"].as_str().unwrap().to_owned();
+    assert!(started["pid"].as_u64().unwrap() >= 1000);
+    assert_eq!(
+        started["log_path"],
+        format!("/workspace/.airlock/jobs/{job_id}.log")
+    );
+    assert!(started["started_at"].as_str().is_some());
+    assert_eq!(started["timeout_seconds"], 30);
+
+    let (is_error, jobs) = tool_call(&client, &url, &session, 9, "sandbox_jobs", json!({})).await;
+    assert!(!is_error);
+    let list = jobs["jobs"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["job_id"], job_id.as_str());
+    assert_eq!(list[0]["status"], "running");
+    assert_eq!(list[0]["pid"], started["pid"]);
+    assert_eq!(list[0]["log_path"], started["log_path"]);
+    assert_eq!(list[0]["command_preview"], "sleep 100");
+    assert_eq!(list[0]["timeout_seconds"], 30);
+    assert!(list[0]["started_at"].as_str().is_some());
+
+    let (is_error, metadata) = tool_call(
+        &client,
+        &url,
+        &session,
+        10,
+        "sandbox_download",
+        json!({"path": format!(".airlock/jobs/{job_id}.json")}),
+    )
+    .await;
+    assert!(!is_error);
+    let metadata_json: Value = serde_json::from_str(metadata["content"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata_json["job_id"], job_id.as_str());
+    assert_eq!(metadata_json["timeout_seconds"], 30);
+
+    let (is_error, killed) = tool_call(
+        &client,
+        &url,
+        &session,
+        11,
+        "sandbox_kill",
+        json!({"job_id": job_id}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(killed["killed"], true);
+    assert_eq!(killed["status"], "killed");
+    let (is_error, killed_again) = tool_call(
+        &client,
+        &url,
+        &session,
+        12,
+        "sandbox_kill",
+        json!({"job_id": job_id}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(killed_again["killed"], false);
+    assert_eq!(killed_again["status"], "already_exited");
+    let (is_error, missing) = tool_call(
+        &client,
+        &url,
+        &session,
+        13,
+        "sandbox_kill",
+        json!({"job_id": "job-missing"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(missing["error"]["code"], "JOB_NOT_FOUND");
+
+    let (is_error, started_no_timeout) = tool_call(
+        &client,
+        &url,
+        &session,
+        14,
+        "sandbox_exec",
+        json!({"command": "sleep 200", "background": true}),
+    )
+    .await;
+    assert!(!is_error);
+    assert!(started_no_timeout["timeout_seconds"].is_null());
+    assert_ne!(started_no_timeout["job_id"], job_id.as_str());
+    let (is_error, jobs) = tool_call(&client, &url, &session, 15, "sandbox_jobs", json!({})).await;
+    assert!(!is_error);
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(jobs["jobs"][0]["status"], "exited");
+
+    // Download slicing for text and binary files.
+    let (is_error, uploaded) = tool_call(
+        &client,
+        &url,
+        &session,
+        16,
+        "sandbox_upload",
+        json!({"path": "slice.txt", "content": "0123456789"}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(uploaded["size_bytes"], 10);
+
+    let (is_error, slice) = tool_call(
+        &client,
+        &url,
+        &session,
+        17,
+        "sandbox_download",
+        json!({"path": "slice.txt", "offset": 2, "length": 3}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(slice["encoding"], "text");
+    assert_eq!(slice["content"], "234");
+    assert_eq!(slice["offset"], 2);
+    assert_eq!(slice["length"], 3);
+    assert_eq!(slice["size_bytes"], 3);
+    assert_eq!(slice["total_bytes"], 10);
+    assert_eq!(slice["eof"], false);
+
+    let (is_error, tail) = tool_call(
+        &client,
+        &url,
+        &session,
+        18,
+        "sandbox_download",
+        json!({"path": "slice.txt", "offset": 8}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(tail["content"], "89");
+    assert_eq!(tail["eof"], true);
+
+    let (is_error, empty_tail) = tool_call(
+        &client,
+        &url,
+        &session,
+        19,
+        "sandbox_download",
+        json!({"path": "slice.txt", "offset": 10}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(empty_tail["content"], "");
+    assert_eq!(empty_tail["length"], 0);
+    assert_eq!(empty_tail["eof"], true);
+
+    let (is_error, out_of_range) = tool_call(
+        &client,
+        &url,
+        &session,
+        20,
+        "sandbox_download",
+        json!({"path": "slice.txt", "offset": 11}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(out_of_range["error"]["code"], "OUT_OF_RANGE");
+
+    let (is_error, bad_length) = tool_call(
+        &client,
+        &url,
+        &session,
+        21,
+        "sandbox_download",
+        json!({"path": "slice.txt", "length": 0}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(bad_length["error"]["code"], "INVALID_ARGUMENTS");
+
+    let (is_error, full) = tool_call(
+        &client,
+        &url,
+        &session,
+        22,
+        "sandbox_download",
+        json!({"path": "slice.txt"}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(full["content"], "0123456789");
+    assert_eq!(full["offset"], 0);
+    assert_eq!(full["length"], 10);
+    assert_eq!(full["total_bytes"], 10);
+    assert_eq!(full["eof"], true);
+
+    let binary = b"\x00\x01\x02\x03\x04\x05";
+    server.backend.put_file(&sandbox_id, "bin.dat", binary);
+    let (is_error, binary_slice) = tool_call(
+        &client,
+        &url,
+        &session,
+        23,
+        "sandbox_download",
+        json!({"path": "bin.dat", "offset": 2, "length": 3}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(binary_slice["encoding"], "base64");
+    assert_eq!(binary_slice["offset"], 2);
+    assert_eq!(binary_slice["length"], 3);
+    assert_eq!(binary_slice["size_bytes"], 3);
+    assert_eq!(binary_slice["total_bytes"], 6);
+    assert_eq!(binary_slice["eof"], false);
+    assert_eq!(
+        binary_slice["resource_uri"],
+        format!("sandbox://{sandbox_id}/bin.dat")
+    );
+    assert!(binary_slice.get("content").is_none());
+
+    let (status, _, body) = post(
+        &client,
+        &url,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "name": "sandbox_download",
+                "arguments": {"path": "bin.dat", "offset": 2, "length": 3}
+            }
+        }),
+        Some(&session),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response = first_jsonrpc_from_sse(&body);
+    let content = &response["result"]["content"];
+    let metadata: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["offset"], 2);
+    assert_eq!(metadata["length"], 3);
+    assert_eq!(metadata["total_bytes"], 6);
+    assert_eq!(metadata["eof"], false);
+    assert_eq!(
+        content[1]["resource"]["uri"],
+        format!("sandbox://{sandbox_id}/bin.dat")
+    );
+    assert_eq!(content[1]["resource"]["blob"], "AgME");
+
+    // sandbox_ls short/long and path validation.
+    let (is_error, _) = tool_call(
+        &client,
+        &url,
+        &session,
+        25,
+        "sandbox_upload",
+        json!({"path": "lsdir/a.txt", "content": "abc"}),
+    )
+    .await;
+    assert!(!is_error);
+    let (is_error, _) = tool_call(
+        &client,
+        &url,
+        &session,
+        26,
+        "sandbox_upload",
+        json!({"path": "lsdir/sub/b.txt", "content": "abcd"}),
+    )
+    .await;
+    assert!(!is_error);
+    let (is_error, listing) = tool_call(
+        &client,
+        &url,
+        &session,
+        27,
+        "sandbox_ls",
+        json!({"path": "lsdir"}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(listing["path"], "lsdir");
+    assert_eq!(listing["truncated"], false);
+    let entries = listing["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], "a.txt");
+    assert_eq!(entries[0]["type"], "file");
+    assert!(entries[0].get("size").is_none());
+    assert_eq!(entries[1]["name"], "sub");
+    assert_eq!(entries[1]["type"], "dir");
+
+    let (is_error, long) = tool_call(
+        &client,
+        &url,
+        &session,
+        28,
+        "sandbox_ls",
+        json!({"path": "lsdir", "long": true}),
+    )
+    .await;
+    assert!(!is_error);
+    let long_entries = long["entries"].as_array().unwrap();
+    assert_eq!(long_entries[0]["size"], 3);
+    assert!(long_entries[0]["mode"].as_str().is_some());
+    assert!(long_entries[0]["mtime"].as_str().is_some());
+
+    let (is_error, absolute) = tool_call(
+        &client,
+        &url,
+        &session,
+        29,
+        "sandbox_ls",
+        json!({"path": "/workspace"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(absolute["error"]["code"], "INVALID_PATH");
+    let (is_error, traversal) = tool_call(
+        &client,
+        &url,
+        &session,
+        30,
+        "sandbox_ls",
+        json!({"path": "../etc"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(traversal["error"]["code"], "INVALID_PATH");
+    let (is_error, missing_dir) = tool_call(
+        &client,
+        &url,
+        &session,
+        31,
+        "sandbox_ls",
+        json!({"path": "nope"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(missing_dir["error"]["code"], "FILE_NOT_FOUND");
+
+    // Metrics include sandbox gauges and exec output/truncation metrics.
+    let metrics_text = server.metrics.encode().unwrap();
+    assert!(
+        metrics_text.contains(&format!(
+            "sandbox_mcp_sandbox_idle_expires_timestamp_seconds{{sandbox_id=\"{sandbox_id}\"}}"
+        )),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(&format!(
+            "sandbox_mcp_sandbox_age_seconds{{sandbox_id=\"{sandbox_id}\"}}"
+        )),
+        "{metrics_text}"
+    );
+    assert!(metrics_text.contains("sandbox_mcp_exec_output_bytes_count"));
+    assert!(metrics_text.contains("sandbox_mcp_exec_truncated_total 1"));
+    assert!(metrics_text.contains("sandbox_mcp_active_sandboxes 1"));
+
+    let (is_error, destroyed) =
+        tool_call(&client, &url, &session, 32, "sandbox_destroy", json!({})).await;
+    assert!(!is_error);
+    assert_eq!(destroyed["destroyed"], true);
+    let metrics_text = server.metrics.encode().unwrap();
+    assert!(
+        !metrics_text.contains(&format!("sandbox_id=\"{sandbox_id}\"")),
+        "{metrics_text}"
+    );
+    assert!(metrics_text.contains("sandbox_mcp_active_sandboxes 0"));
+    let (is_error, no_jobs) =
+        tool_call(&client, &url, &session, 33, "sandbox_jobs", json!({})).await;
+    assert!(is_error);
+    assert_eq!(no_jobs["error"]["code"], "NO_ACTIVE_SANDBOX");
 }
 
 #[tokio::test]

@@ -5,8 +5,12 @@ sandboxes on Kubernetes using [gVisor](https://gvisor.dev/).
 
 The project ships `sandbox-mcp`, a small Rust service in your cluster. It creates ephemeral
 `RuntimeClass: gvisor` Pods in a dedicated namespace, exposes a small MCP tool
-surface (`create`, `exec`, `upload`, `download`, `status`, `destroy`), and
-enforces lifecycle, resource, network, and file-transfer limits. Sandbox Pods
+surface (`create`, `exec`, `upload`, `download`, `status`, `destroy`, `ls`,
+`jobs`, `kill`), and enforces lifecycle, resource, network, and file-transfer
+limits. `sandbox_exec` supports per-call environment variables, remembered
+working directories, detached background jobs, and full-output logs on
+truncation; `sandbox_download` supports byte-range slicing; `sandbox_ls`
+lists workspace directories. Sandbox Pods
 never mount the caller's workspace or credentials; files move only through
 explicit bounded upload/download tools.
 
@@ -16,7 +20,7 @@ by any agent framework; any MCP Streamable HTTP client with bearer auth works.
 
 ## Status
 
-Early development (`v0.3.0`). APIs, manifests, and limits may still change.
+Early development (`v0.4.0`). APIs, manifests, and limits may still change.
 
 ## Design at a glance
 
@@ -33,7 +37,9 @@ Early development (`v0.3.0`). APIs, manifests, and limits may still change.
   private networks or cloud metadata, and run with seccomp `RuntimeDefault`
   and dropped capabilities.
 - **Explicit data boundary**: the sandbox starts empty; text/base64 files move
-  only through size-limited `sandbox_upload` and `sandbox_download`.
+  only through size-limited `sandbox_upload` and `sandbox_download` (with
+  optional byte-range slicing). Exec output truncation logs and background job
+  records/logs stay inside the sandbox workspace.
 - **Fail closed**: a ValidatingAdmissionPolicy enforces the full sandbox Pod
   contract on CREATE and UPDATE, rejecting missing `runtimeClassName: gvisor`,
   host ports, env/secret references, image pull secrets, placement overrides,
@@ -151,6 +157,7 @@ table). Secrets are never passed as flags.
 | `--exec-max-timeout-secs` | `SANDBOX_MCP_EXEC_MAX_TIMEOUT_SECS` | `600` | Max accepted timeout; ceiling 600 |
 | `--max-output-bytes` | `SANDBOX_MCP_MAX_OUTPUT_BYTES` | `262144` | Combined stdout+stderr cap (256 KiB) |
 | `--max-file-bytes` | `SANDBOX_MCP_MAX_FILE_BYTES` | `2097152` | Upload/download cap (default 2 MiB; up to 10 MiB) |
+| `--max-jobs` | `SANDBOX_MCP_MAX_JOBS` | `8` | Concurrent tracked background jobs per sandbox (1..=64) |
 | `--max-request-bytes` | `SANDBOX_MCP_MAX_REQUEST_BYTES` | `8388608` | MCP HTTP request body cap (fits base64 upload) |
 | `--create-timeout-secs` | `SANDBOX_MCP_CREATE_TIMEOUT_SECS` | `90` | Wait for sandbox Pod readiness |
 | `--cpu-request` / `--cpu-limit` | `SANDBOX_MCP_CPU_REQUEST` / `SANDBOX_MCP_CPU_LIMIT` | `100m` / `2` | Sandbox container resources |
@@ -182,39 +189,59 @@ returned as MCP `isError: true` results whose text is JSON:
 | Tool | Arguments | Behavior |
 |---|---|---|
 | `sandbox_create` | `label?` (string) | Creates a sandbox if none is active, or returns the active one (`created: false`). Returns `sandbox_id`, `label`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`. |
-| `sandbox_exec` | `sandbox_id?`, `command`, `cwd?`, `timeout?` | Runs `bash -lc <command>` in a fresh shell (filesystem persists). `cwd` defaults to `/workspace` and must stay under `/workspace`. Output is capped at 256 KiB combined (stdout+stderr) with a truncation marker. Default timeout 120 s, max 600 s; timed-out commands are killed. Returns `sandbox_id`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, `truncated`, `stdout_bytes`, `stderr_bytes`. |
+| `sandbox_exec` | `sandbox_id?`, `command`, `cwd?`, `timeout?`, `env?`, `background?` | Runs `bash -lc <command>` in a fresh shell (filesystem persists). `cwd` defaults to the sandbox's remembered cwd (initially `/workspace`); relative paths resolve against it, absolute paths must stay under `/workspace`, and a successful exec with explicit `cwd` updates the remembered value. `env` adds per-call variables (max 64 vars / 32 KiB total; names match `[A-Za-z_][A-Za-z0-9_]*`; values cannot contain NUL; `HOME`, `TMPDIR`, and `PATH` are reserved and rejected with `INVALID_ARGUMENTS`). Output is capped at 256 KiB combined (stdout+stderr) with a truncation marker; when truncated, the full combined output is saved at `/workspace/.airlock/exec/<exec_id>.log` and returned as relative `log_path`. Default timeout 120 s, max 600 s; timed-out commands are killed. Returns `sandbox_id`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, `truncated`, `stdout_bytes`, `stderr_bytes`, and `log_path` only when truncated. With `background: true`, starts a detached `bash -lc <command>` job (same `cwd`/`env`; omitted `timeout` runs until the sandbox is destroyed) and returns `sandbox_id`, `background: true`, `job_id`, `pid`, `log_path` (`/workspace/.airlock/jobs/<job_id>.log`), `command_preview`, `started_at`, and `timeout_seconds`. |
 | `sandbox_upload` | `sandbox_id?`, `path`, `content`, `encoding?` | Writes a file under `/workspace`. `path` is relative to `/workspace`; absolute paths, `.`/`..`, empty components, symlink escapes, and non-regular targets are rejected. `encoding` is `text` (default) or `base64`. Default max 2 MiB per file (configurable up to 10 MiB); parent directories are created safely. Returns `sandbox_id`, `path`, `size_bytes`, `encoding`. |
-| `sandbox_download` | `sandbox_id?`, `path` | Reads a file under `/workspace` (same path limits and symlink rejection). Text files return JSON: `sandbox_id`, `path`, `size_bytes`, `encoding: "text"`, `content`. Binary files return a metadata text block (`sandbox_id`, `path`, `size_bytes`, `encoding: "base64"`, `mime_type`, `resource_uri`) plus an MCP embedded resource blob (`type: "resource"`) so clients that materialize embedded resources can save it as an attachment without base64 entering the model context. |
+| `sandbox_download` | `sandbox_id?`, `path`, `offset?`, `length?` | Reads a file under `/workspace` (same path limits and symlink rejection). `offset` defaults to 0; `length` is `1..=max_file_bytes` and defaults to reading up to `max_file_bytes` from `offset`. Slices up to the per-call cap are allowed even when the total file is larger; a full download with no `offset`/`length` keeps the `FILE_TOO_LARGE` total-file cap. Offset past the file returns `OUT_OF_RANGE`; offset equal to the file size returns an empty slice. Responses include `offset`, `length`, `total_bytes`, and `eof`. Text files return JSON: `sandbox_id`, `path`, `size_bytes`, `encoding: "text"`, `content`, `offset`, `length`, `total_bytes`, `eof`. Binary files return a metadata text block (`sandbox_id`, `path`, `size_bytes`, `encoding: "base64"`, `mime_type`, `resource_uri`, `offset`, `length`, `total_bytes`, `eof`) plus an MCP embedded resource blob (`type: "resource"`) carrying the returned slice so clients that materialize embedded resources can save it as an attachment without base64 entering the model context. The resource URI stays `sandbox://<sandbox_id>/<path>`. |
 | `sandbox_status` | `sandbox_id?` | Reports `exists`, pod `phase`, `label`, `created_at`, `idle_seconds`, idle/max expiry timestamps, `limits`, and `last_exec` (bounded command preview, exit code, duration, timeout, truncation, outcome). If the Pod disappeared, reports `exists: false` and clears the slot. |
-| `sandbox_destroy` | `sandbox_id?` | Deletes the sandbox Pod and all processes/files immediately. Idempotent: returns `existed: false, destroyed: false` when nothing matches. |
+| `sandbox_destroy` | `sandbox_id?` | Deletes the sandbox Pod and all processes, background jobs, and files immediately. Idempotent: returns `existed: false, destroyed: false` when nothing matches. |
+| `sandbox_ls` | `sandbox_id?`, `path?`, `long?` | Lists a directory under `/workspace` (default workspace root). Paths are relative to `/workspace`; absolute paths, traversal, and symlink escapes are rejected. Returns up to 1000 entries with `name` and `type` (`file`, `dir`, `symlink`, `other`) plus `truncated`; `long: true` adds `size`, `mode`, and `mtime`. Recorded jobs live under `.airlock/jobs/` and exec truncation logs under `.airlock/exec/`. |
+| `sandbox_jobs` | `sandbox_id?` | Lists persisted background jobs with `job_id`, `pid`, `status` (`running` or `exited`), `exit_code` when finished, `log_path`, bounded `command_preview`, `started_at`, and `timeout_seconds`. Polling counts as sandbox activity. |
+| `sandbox_kill` | `sandbox_id?`, `job_id` | Terminates a background job's process group (TERM then KILL). Idempotent: an already-exited job returns a clean result with `killed: false`, and a missing job returns structured `JOB_NOT_FOUND`. |
 
 Execution details:
 
 - Commands run as root inside the gVisor sandbox container, with `HOME=/workspace`,
-  `TMPDIR=/tmp`, `DEBIAN_FRONTEND=noninteractive`, and `LANG=C.UTF-8`.
-- Upload/download run a small Python helper inside the sandbox that walks
+  `TMPDIR=/tmp`, `DEBIAN_FRONTEND=noninteractive`, and `LANG=C.UTF-8`. Per-call
+  `env` variables apply only to that `bash -lc` invocation (or background job)
+  and do not persist; `HOME`, `TMPDIR`, and `PATH` cannot be overridden.
+- Remembered `cwd` lives in server memory per sandbox, defaults to `/workspace`,
+  updates only after a successful exec that supplied an explicit `cwd`, and
+  resets on destroy/expiry/restart re-adopt.
+- Background jobs start detached via `bash -lc`, record metadata under
+  `/workspace/.airlock/jobs/`, write output under the logged path, and are
+  capped at `SANDBOX_MCP_MAX_JOBS` concurrent running jobs per sandbox
+  (default 8; exceeding returns `JOB_LIMIT`). Starting/output of background jobs
+  does not extend idle TTL; polling `sandbox_jobs` and `sandbox_kill` do count
+  as activity. Jobs die with the sandbox.
+- Upload/download/list run a small Python helper inside the sandbox that walks
   components from `/workspace` using `O_NOFOLLOW` + directory file descriptors,
-  so symlinks created by sandbox code cannot escape the workspace.
+  so symlinks created by sandbox code cannot escape the workspace. Download
+  slicing stats then reads only the requested byte range.
 - Idle TTL resets on tool activity; in-flight operations prevent idle expiry but
   never extend the hard maximum lifetime. A background loop destroys expired
   sandboxes and deletes orphaned labeled Pods left from a previous process.
-- `sandbox_destroy` and shutdown do not wait for long-running exec calls; the
-  Pod is deleted and the exec stream is cancelled.
+- `sandbox_destroy` and shutdown do not wait for long-running exec calls or
+  background jobs; the Pod is deleted and exec streams are cancelled, killing
+  all jobs and processes with it.
 
 Limits at a glance: 1 active sandbox; 2 CPU / 2 GiB RAM; 4 GiB `/workspace`,
 1 GiB `/tmp`, ~6 GiB ephemeral-storage; exec 120 s default / 600 s max; output
-256 KiB; files 2 MiB default (configurable up to 10 MiB); idle TTL 30 min; max lifetime 4 h.
+256 KiB returned (full log inside sandbox when truncated); files 2 MiB default
+(configurable up to 10 MiB) per call; up to 8 concurrent background jobs per
+sandbox; idle TTL 30 min; max lifetime 4 h.
 
 ## Observability
 
 Structured JSON logs go to stdout. Events include `sandbox_created`,
 `sandbox_existing`, `sandbox_destroyed`, `sandbox_destroy_failed`,
 `sandbox_exec`, `sandbox_exec_error`, `sandbox_upload`, `sandbox_download`,
-`sandbox_expired`, `sandbox_orphans_cleaned`, `auth_failed`. Exec logs record a
-bounded single-line command preview, exit code, duration, timeout/truncation
-flags, and output byte counts — never full command output or file contents.
-Upload/download logs record path, size, and encoding. Token values are never
-logged.
+`sandbox_expired`, `sandbox_orphans_cleaned`, `sandbox_exec_background`,
+`sandbox_exec_background_error`, `sandbox_jobs`, `sandbox_kill`, `sandbox_ls`,
+`auth_failed`. Exec logs record a bounded single-line command preview, exit
+code, duration, timeout/truncation flags, output byte counts, and the log path
+when truncated — never full command output or file contents. Upload/download
+logs record path, size, encoding, and slice offsets/lengths. Job logs record
+job id, pid, status, and bounded previews. Token values are never logged.
 
 Prometheus metrics (on the metrics listener):
 
@@ -223,8 +250,12 @@ Prometheus metrics (on the metrics listener):
 | `sandbox_mcp_sandbox_create_total` | counter | `outcome` (`created`, `existing`, `failed`) |
 | `sandbox_mcp_sandbox_destroy_total` | counter | `outcome` (`destroyed`, `absent`, `failed`) |
 | `sandbox_mcp_active_sandboxes` | gauge | — |
+| `sandbox_mcp_sandbox_idle_expires_timestamp_seconds` | gauge | `sandbox_id` (active sandboxes only) |
+| `sandbox_mcp_sandbox_age_seconds` | gauge | `sandbox_id` (active sandboxes only) |
 | `sandbox_mcp_exec_total` | counter | `outcome` (`success`, `timeout`, `error`) |
 | `sandbox_mcp_exec_duration_seconds` | histogram | — |
+| `sandbox_mcp_exec_output_bytes` | histogram | — |
+| `sandbox_mcp_exec_truncated_total` | counter | — |
 | `sandbox_mcp_cleanup_failures_total` | counter | `kind` (`idle_ttl`, `max_lifetime`, `destroy`, `orphan`, `shutdown`) |
 | `sandbox_mcp_file_transfer_total` | counter | `direction`, `outcome` |
 | `sandbox_mcp_file_transfer_bytes_total` | counter | `direction` |
@@ -253,7 +284,9 @@ multi-tenant sandbox service.
 - The server is a single-replica design with in-memory sandbox state. Do not
   scale it to multiple replicas.
 - Do not place secrets in a sandbox; treat all code and files inside it as
-  untrusted.
+  untrusted. Per-call `env` values and background job logs/metadata stay inside
+  the sandbox workspace and are not written to server logs, but they are
+  visible to sandbox processes; do not pass secrets through `env`.
 
 See [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md)
 for the full model and disclosure process.

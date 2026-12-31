@@ -260,6 +260,7 @@ pub(crate) mod tests_support {
             exec_max_timeout: Duration::from_secs(600),
             max_output_bytes: 262_144,
             max_file_bytes: 2 * 1024 * 1024,
+            max_jobs: 8,
             limits: ResourceLimits::default(),
         };
         let metrics = Arc::new(Metrics::new().unwrap());

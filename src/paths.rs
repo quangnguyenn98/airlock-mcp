@@ -81,8 +81,25 @@ pub fn validate_relative_path(path: &str) -> Result<String, PathError> {
 /// only if they are `/workspace` itself or below it. Dot segments are rejected
 /// rather than normalized so typos surface as errors.
 pub fn validate_cwd(cwd: Option<&str>) -> Result<String, PathError> {
+    resolve_cwd(WORKSPACE_ROOT, cwd)
+}
+
+/// Resolve an optional exec working directory against a remembered base cwd.
+///
+/// Omitted `cwd` returns `base`; relative paths resolve under `base`; absolute
+/// paths must be `/workspace` or below it. Dot segments are rejected.
+pub fn resolve_cwd(base: &str, cwd: Option<&str>) -> Result<String, PathError> {
+    let base = base.trim_end_matches('/');
+    let base = if base.is_empty() {
+        WORKSPACE_ROOT
+    } else {
+        base
+    };
+    if base != WORKSPACE_ROOT && !base.starts_with("/workspace/") {
+        return Err(PathError::Absolute);
+    }
     let Some(cwd) = cwd else {
-        return Ok(WORKSPACE_ROOT.to_owned());
+        return Ok(base.to_owned());
     };
     if cwd.is_empty() {
         return Err(PathError::Empty);
@@ -103,15 +120,28 @@ pub fn validate_cwd(cwd: Option<&str>) -> Result<String, PathError> {
     if trimmed.is_empty() || trimmed == "/" {
         return Err(PathError::Absolute);
     }
-    let relative = if let Some(rest) = trimmed.strip_prefix("/workspace/") {
-        rest
-    } else if trimmed.starts_with('/') {
+    if let Some(rest) = trimmed.strip_prefix("/workspace/") {
+        validate_relative_path(rest)?;
+        return Ok(format!("{WORKSPACE_ROOT}/{rest}"));
+    }
+    if trimmed.starts_with('/') {
         return Err(PathError::Absolute);
+    }
+    validate_relative_path(trimmed)?;
+    if base == WORKSPACE_ROOT {
+        Ok(format!("{WORKSPACE_ROOT}/{trimmed}"))
     } else {
-        trimmed
-    };
-    validate_relative_path(relative)?;
-    Ok(format!("{WORKSPACE_ROOT}/{relative}"))
+        Ok(format!("{base}/{trimmed}"))
+    }
+}
+
+/// Validate an optional `sandbox_ls` path: absent or empty means the workspace
+/// root; otherwise it must be a safe workspace-relative path.
+pub fn validate_ls_path(path: Option<&str>) -> Result<Option<String>, PathError> {
+    match path {
+        None | Some("") => Ok(None),
+        Some(path) => validate_relative_path(path).map(Some),
+    }
 }
 
 /// Validate an optional user label (stored as a pod annotation, not a label).
@@ -215,6 +245,37 @@ mod tests {
         assert!(validate_cwd(Some("/workspace2")).is_err());
         assert!(validate_cwd(Some("")).is_err());
         assert!(validate_cwd(Some("/")).is_err());
+    }
+
+    #[test]
+    fn resolves_relative_cwd_against_base() {
+        assert_eq!(resolve_cwd("/workspace", None).unwrap(), "/workspace");
+        assert_eq!(
+            resolve_cwd("/workspace/sub", None).unwrap(),
+            "/workspace/sub"
+        );
+        assert_eq!(
+            resolve_cwd("/workspace/sub", Some("nested")).unwrap(),
+            "/workspace/sub/nested"
+        );
+        assert_eq!(
+            resolve_cwd("/workspace/sub", Some("/workspace/other")).unwrap(),
+            "/workspace/other"
+        );
+        assert!(resolve_cwd("/workspace/sub", Some("../x")).is_err());
+        assert!(resolve_cwd("/etc", Some("x")).is_err());
+    }
+
+    #[test]
+    fn ls_path_treats_missing_and_empty_as_root() {
+        assert_eq!(validate_ls_path(None).unwrap(), None);
+        assert_eq!(validate_ls_path(Some("")).unwrap(), None);
+        assert_eq!(
+            validate_ls_path(Some("dir")).unwrap(),
+            Some("dir".to_owned())
+        );
+        assert!(validate_ls_path(Some("/workspace")).is_err());
+        assert!(validate_ls_path(Some("../x")).is_err());
     }
 
     #[test]

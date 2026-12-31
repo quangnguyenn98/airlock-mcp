@@ -19,11 +19,13 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Status};
 use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
 use kube::{Api, Client};
+use serde::Deserialize;
 use tracing::{debug, warn};
 
 use super::{
-    ANNOTATION_USER_LABEL, BackendError, BackendStatus, CONTAINER_NAME, CreateRequest,
-    CreateResult, ExecRequest, ExecResult, LABEL_MANAGED_BY, LABEL_NAME, LABEL_SANDBOX_ID,
+    ANNOTATION_USER_LABEL, BackendError, BackendStatus, BackgroundRequest, BackgroundStart,
+    CONTAINER_NAME, CreateRequest, CreateResult, DirectoryListing, DownloadRange, ExecRequest,
+    ExecResult, JobInfo, KillJobResult, LABEL_MANAGED_BY, LABEL_NAME, LABEL_SANDBOX_ID,
     MANAGED_BY_VALUE, RUNTIME_CLASS, ResourceLimits, SANDBOX_CAPABILITIES, SANDBOX_NAME_VALUE,
     SandboxBackend,
 };
@@ -44,13 +46,24 @@ const EXEC_WRAPPER: &str = r#"set -u
 cwd="$1"
 cmd="$2"
 timeout_secs="$3"
+log_rel="$4"
 real="$(realpath -m -- "$cwd" 2>/dev/null)" || { echo "sandbox-mcp: invalid working directory" >&2; exit 125; }
 case "$real" in
   /workspace|/workspace/*) ;;
   *) echo "sandbox-mcp: working directory escapes /workspace" >&2; exit 126 ;;
 esac
 cd -- "$real" || { echo "sandbox-mcp: cannot enter working directory" >&2; exit 125; }
-exec timeout --kill-after=5s --signal=TERM "${timeout_secs}s" bash -lc "$cmd"
+case "$log_rel" in
+  .airlock/exec/*.log) ;;
+  *) echo "sandbox-mcp: invalid exec log path" >&2; exit 127 ;;
+esac
+log="/workspace/$log_rel"
+mkdir -p /workspace/.airlock/exec
+exec 3>&1 4>&2
+timeout --kill-after=5s --signal=TERM "${timeout_secs}s" bash -lc "$cmd" > >(tee -a -- "$log" >&3) 2> >(tee -a -- "$log" >&4)
+status=$?
+wait
+exit "$status"
 "#;
 
 /// Python helper for upload/download. It walks path components from the
@@ -58,7 +71,7 @@ exec timeout --kill-after=5s --signal=TERM "${timeout_secs}s" bash -lc "$cmd"
 /// escape `/workspace`. Exit codes: 2 not found, 20 escape/symlink, 21 not a
 /// regular file, 22 invalid path, 27 too large.
 const FILE_HELPER_SCRIPT: &str = r#"
-import errno, os, stat, sys
+import errno, json, os, stat, sys
 
 def fail(code, message):
     sys.stderr.write(message + "\n")
@@ -69,11 +82,18 @@ root = sys.argv[2]
 rel = sys.argv[3]
 limit = int(sys.argv[4])
 
-if not rel or rel.startswith("/") or "\0" in rel:
-    fail(22, "invalid path")
-parts = rel.split("/")
-if any(p in ("", ".", "..") for p in parts):
-    fail(22, "invalid path")
+if mode == "list":
+    if rel.startswith("/") or "\0" in rel:
+        fail(22, "invalid path")
+    parts = [] if rel == "" else rel.split("/")
+    if len(parts) > 0 and any(p in ("", ".", "..") for p in parts):
+        fail(22, "invalid path")
+else:
+    if not rel or rel.startswith("/") or "\0" in rel:
+        fail(22, "invalid path")
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        fail(22, "invalid path")
 
 root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
 fd = root_fd
@@ -82,6 +102,8 @@ try:
         try:
             next_fd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         except FileNotFoundError:
+            if mode != "upload":
+                fail(2, "file not found")
             try:
                 os.mkdir(comp, 0o700, dir_fd=fd)
             except FileExistsError:
@@ -99,6 +121,52 @@ try:
         if fd != root_fd:
             os.close(fd)
         fd = next_fd
+    if mode == "list":
+        if parts:
+            try:
+                next_fd = os.open(parts[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                fail(2, "file not found")
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    fail(20, "refusing to follow symlink")
+                if exc.errno in (errno.ENOTDIR, errno.EISDIR):
+                    try:
+                        st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+                        if stat.S_ISLNK(st.st_mode):
+                            fail(20, "refusing to follow symlink")
+                    except OSError:
+                        pass
+                    fail(21, "target is not a directory")
+                raise
+            if fd != root_fd:
+                os.close(fd)
+            fd = next_fd
+        long_mode = len(sys.argv) > 5 and sys.argv[5] == "1"
+        names = sorted(os.listdir(fd))
+        truncated = len(names) > limit
+        entries = []
+        import datetime
+        for name in names[:limit]:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st.st_mode):
+                kind = "dir"
+            elif stat.S_ISLNK(st.st_mode):
+                kind = "symlink"
+            else:
+                kind = "other"
+            entry = {"name": name, "type": kind}
+            if long_mode:
+                entry["size"] = st.st_size
+                entry["mode"] = stat.filemode(st.st_mode)
+                entry["mtime"] = datetime.datetime.fromtimestamp(
+                    st.st_mtime, datetime.timezone.utc
+                ).isoformat().replace("+00:00", "Z")
+            entries.append(entry)
+        sys.stdout.write(json.dumps({"entries": entries, "truncated": truncated}))
+        sys.exit(0)
     name = parts[-1]
     if mode == "upload":
         data = sys.stdin.buffer.read(limit + 1)
@@ -114,7 +182,7 @@ try:
             raise
         with os.fdopen(out_fd, "wb") as handle:
             handle.write(data)
-    elif mode == "download":
+    elif mode in ("download", "stat", "slice"):
         try:
             in_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         except FileNotFoundError:
@@ -129,14 +197,30 @@ try:
         if not stat.S_ISREG(st.st_mode):
             os.close(in_fd)
             fail(21, "target is not a regular file")
-        if st.st_size > limit:
+        if mode == "stat":
             os.close(in_fd)
-            fail(27, "file too large")
-        with os.fdopen(in_fd, "rb") as handle:
-            data = handle.read(limit + 1)
-        if len(data) > limit:
-            fail(27, "file too large")
-        sys.stdout.buffer.write(data)
+            sys.stdout.write('{"total_bytes": %d}' % st.st_size)
+        elif mode == "slice":
+            offset = int(sys.argv[5])
+            count = int(sys.argv[6])
+            if offset < 0 or count < 0:
+                os.close(in_fd)
+                fail(22, "invalid range")
+            with os.fdopen(in_fd, "rb") as handle:
+                handle.seek(offset)
+                data = handle.read(count + 1)
+            if len(data) > count:
+                data = data[:count]
+            sys.stdout.buffer.write(data)
+        else:
+            if st.st_size > limit:
+                os.close(in_fd)
+                fail(27, "file too large")
+            with os.fdopen(in_fd, "rb") as handle:
+                data = handle.read(limit + 1)
+            if len(data) > limit:
+                fail(27, "file too large")
+            sys.stdout.buffer.write(data)
     else:
         fail(22, "invalid mode")
 finally:
@@ -144,6 +228,206 @@ finally:
         os.close(fd)
     except OSError:
         pass
+"#;
+
+/// Python helper for background jobs. Modes: start, list, kill.
+const JOB_HELPER_SCRIPT: &str = r#"
+import json, os, re, signal, subprocess, sys, time
+
+mode = sys.argv[1]
+root = "/workspace"
+jobs_dir = "/workspace/.airlock/jobs"
+job_re = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+SUPERVISOR = r'''import json, os, subprocess, sys
+meta_path, exit_path, log_path = sys.argv[1:4]
+spec = json.loads(sys.stdin.read())
+env = os.environ.copy()
+env.update(spec.get("env") or {})
+argv = ["bash", "-lc", spec["command"]]
+timeout = spec.get("timeout_seconds")
+if timeout:
+    argv = ["timeout", "--kill-after=5s", "--signal=TERM", str(int(timeout)) + "s"] + argv
+with open(log_path, "ab", buffering=0) as log:
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=spec["cwd"], env=env)
+    rc = proc.wait()
+tmp = exit_path + ".tmp"
+with open(tmp, "w") as handle:
+    json.dump({"exit_code": rc}, handle)
+os.replace(tmp, exit_path)
+'''
+
+def fail(code, message):
+    sys.stderr.write(message + "\n")
+    sys.exit(code)
+
+def pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        with open("/proc/%d/stat" % pid, "r") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        return fields[0] != "Z"
+    except FileNotFoundError:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    except Exception:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+def load_meta(job_id):
+    if not job_re.match(job_id):
+        fail(22, "invalid job id")
+    path = os.path.join(jobs_dir, job_id + ".json")
+    try:
+        with open(path, "r") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        fail(28, "job not found")
+
+def read_exit(job_id):
+    path = os.path.join(jobs_dir, job_id + ".exit")
+    try:
+        with open(path, "r") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return None
+
+if mode == "start":
+    spec = json.loads(sys.stdin.read())
+    job_id = spec["job_id"]
+    if not job_re.match(job_id):
+        fail(22, "invalid job id")
+    cwd = os.path.realpath(spec.get("cwd") or root)
+    if not (cwd == root or cwd.startswith(root + "/")):
+        fail(20, "working directory escapes /workspace")
+    if not os.path.isdir(cwd):
+        fail(21, "working directory does not exist")
+    os.makedirs(jobs_dir, mode=0o700, exist_ok=True)
+    log_path = os.path.join(jobs_dir, job_id + ".log")
+    exit_path = os.path.join(jobs_dir, job_id + ".exit")
+    meta_path = os.path.join(jobs_dir, job_id + ".json")
+    try:
+        os.remove(exit_path)
+    except FileNotFoundError:
+        pass
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", SUPERVISOR, meta_path, exit_path, log_path],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        cwd=cwd,
+    )
+    meta = {
+        "job_id": job_id,
+        "pid": proc.pid,
+        "log_path": spec["log_path"],
+        "command_preview": spec["command_preview"],
+        "started_at": spec["started_at"],
+        "timeout_seconds": spec.get("timeout_seconds"),
+    }
+    tmp = meta_path + ".tmp"
+    with open(tmp, "w") as handle:
+        json.dump(meta, handle)
+    os.replace(tmp, meta_path)
+    payload = {
+        "command": spec["command"],
+        "cwd": cwd,
+        "env": spec.get("env") or {},
+        "timeout_seconds": spec.get("timeout_seconds"),
+    }
+    proc.stdin.write(json.dumps(payload).encode())
+    proc.stdin.close()
+    sys.stdout.write(json.dumps({"pid": proc.pid}))
+elif mode == "list":
+    jobs = []
+    if os.path.isdir(jobs_dir):
+        for name in sorted(os.listdir(jobs_dir)):
+            if not name.endswith(".json"):
+                continue
+            job_id = name[:-5]
+            if not job_re.match(job_id):
+                continue
+            try:
+                with open(os.path.join(jobs_dir, name), "r") as handle:
+                    meta = json.load(handle)
+            except Exception:
+                continue
+            status = "running"
+            exit_code = None
+            ex = read_exit(job_id)
+            if ex is not None:
+                status = "exited"
+                exit_code = ex.get("exit_code")
+            elif not pid_alive(int(meta.get("pid", 0))):
+                status = "exited"
+            meta["job_id"] = job_id
+            meta["status"] = status
+            meta["exit_code"] = exit_code
+            jobs.append(meta)
+    sys.stdout.write(json.dumps({"jobs": jobs}))
+elif mode == "kill":
+    job_id = sys.stdin.read().strip()
+    meta = load_meta(job_id)
+    ex = read_exit(job_id)
+    pid = int(meta.get("pid", 0))
+    if ex is not None or not pid_alive(pid):
+        exit_code = ex.get("exit_code") if ex is not None else None
+        sys.stdout.write(json.dumps({
+            "job_id": job_id,
+            "status": "already_exited",
+            "killed": False,
+            "exit_code": exit_code,
+        }))
+        sys.exit(0)
+    def send_signal(sig):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+    send_signal(signal.SIGTERM)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        ex = read_exit(job_id)
+        if ex is not None or not pid_alive(pid):
+            break
+        time.sleep(0.05)
+    ex = read_exit(job_id)
+    exit_code = ex.get("exit_code") if ex is not None else None
+    if ex is None:
+        if pid_alive(pid):
+            send_signal(signal.SIGKILL)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and pid_alive(pid):
+                time.sleep(0.05)
+        exit_path = os.path.join(jobs_dir, job_id + ".exit")
+        tmp = exit_path + ".tmp"
+        try:
+            with open(tmp, "w") as handle:
+                json.dump({"exit_code": None, "killed": True}, handle)
+            os.replace(tmp, exit_path)
+        except OSError:
+            pass
+    sys.stdout.write(json.dumps({
+        "job_id": job_id,
+        "status": "killed",
+        "killed": True,
+        "exit_code": exit_code,
+    }))
+else:
+    fail(22, "invalid mode")
 "#;
 
 /// Configuration for [`KubernetesGvisorBackend`].
@@ -400,30 +684,86 @@ impl KubernetesGvisorBackend {
         })
     }
 
+    async fn run_helper_script(
+        &self,
+        sandbox_id: &str,
+        script: &str,
+        helper_args: Vec<String>,
+        stdin_data: Option<&[u8]>,
+        capture_limit: usize,
+    ) -> Result<AttachedOutput, BackendError> {
+        let pod_name = self.ensure_running(sandbox_id).await?;
+        let mut command = vec![
+            "python3".to_owned(),
+            "-I".to_owned(),
+            "-B".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+        ];
+        command.extend(helper_args);
+        self.run_attached(
+            &pod_name,
+            command,
+            stdin_data,
+            HELPER_TIMEOUT,
+            capture_limit,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_file_helper(
         &self,
         sandbox_id: &str,
         mode: &str,
         path: &str,
         limit: usize,
+        extra: &[String],
         stdin_data: Option<&[u8]>,
         capture_limit: usize,
     ) -> Result<AttachedOutput, BackendError> {
-        let pod_name = self.ensure_running(sandbox_id).await?;
-        let argv = vec![
-            "python3".to_owned(),
-            "-I".to_owned(),
-            "-B".to_owned(),
-            "-c".to_owned(),
-            FILE_HELPER_SCRIPT.to_owned(),
+        let mut args = vec![
             mode.to_owned(),
             "/workspace".to_owned(),
             path.to_owned(),
             limit.to_string(),
         ];
-        self.run_attached(&pod_name, argv, stdin_data, HELPER_TIMEOUT, capture_limit)
-            .await
+        args.extend(extra.iter().cloned());
+        self.run_helper_script(
+            sandbox_id,
+            FILE_HELPER_SCRIPT,
+            args,
+            stdin_data,
+            capture_limit,
+        )
+        .await
     }
+
+    async fn run_job_helper(
+        &self,
+        sandbox_id: &str,
+        mode: &str,
+        input: &serde_json::Value,
+    ) -> Result<AttachedOutput, BackendError> {
+        let payload = if mode == "kill" {
+            input["job_id"].as_str().unwrap_or_default().to_owned()
+        } else {
+            input.to_string()
+        };
+        self.run_helper_script(
+            sandbox_id,
+            JOB_HELPER_SCRIPT,
+            vec![mode.to_owned()],
+            Some(payload.as_bytes()),
+            1024 * 1024,
+        )
+        .await
+    }
+}
+
+#[derive(Deserialize)]
+struct JobsPayload {
+    jobs: Vec<JobInfo>,
 }
 
 struct AttachedOutput {
@@ -523,7 +863,18 @@ impl SandboxBackend for KubernetesGvisorBackend {
         request: ExecRequest,
     ) -> Result<ExecResult, BackendError> {
         let pod_name = self.ensure_running(sandbox_id).await?;
-        let argv = vec![
+        let log_rel = request
+            .full_log_path
+            .clone()
+            .unwrap_or_else(|| ".airlock/exec/default.log".into());
+        let mut argv = Vec::new();
+        if !request.env.is_empty() {
+            argv.push("env".to_owned());
+            for (name, value) in &request.env {
+                argv.push(format!("{name}={value}"));
+            }
+        }
+        argv.extend([
             "bash".to_owned(),
             "-lc".to_owned(),
             EXEC_WRAPPER.to_owned(),
@@ -531,7 +882,8 @@ impl SandboxBackend for KubernetesGvisorBackend {
             request.cwd.clone(),
             request.command.clone(),
             request.timeout_secs.to_string(),
-        ];
+            log_rel,
+        ]);
         let remote_timeout = Duration::from_secs(request.timeout_secs);
         let host_timeout = remote_timeout + Duration::from_secs(EXEC_GRACE_SECONDS);
         let output = self
@@ -568,6 +920,7 @@ impl SandboxBackend for KubernetesGvisorBackend {
                 "upload",
                 path,
                 max_bytes,
+                &[],
                 Some(data),
                 HELPER_CAPTURE_LIMIT,
             )
@@ -593,6 +946,7 @@ impl SandboxBackend for KubernetesGvisorBackend {
                 "download",
                 path,
                 max_bytes,
+                &[],
                 None,
                 max_bytes.max(1024),
             )
@@ -607,6 +961,182 @@ impl SandboxBackend for KubernetesGvisorBackend {
             return Ok(output.stdout);
         }
         Err(map_helper_failure(&output))
+    }
+
+    async fn download_range(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        max_bytes: usize,
+    ) -> Result<DownloadRange, BackendError> {
+        let stat = self
+            .run_file_helper(
+                sandbox_id,
+                "stat",
+                path,
+                max_bytes,
+                &[],
+                None,
+                HELPER_CAPTURE_LIMIT,
+            )
+            .await?;
+        if stat.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        if stat.exit_code != Some(0) {
+            return Err(map_helper_failure(&stat));
+        }
+        let payload: serde_json::Value = serde_json::from_slice(&stat.stdout)
+            .map_err(|error| BackendError::Internal(format!("stat helper output: {error}")))?;
+        let total_bytes = payload
+            .get("total_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| BackendError::Internal("stat helper missing total_bytes".into()))?;
+        if offset >= total_bytes {
+            return Ok(DownloadRange {
+                data: Vec::new(),
+                total_bytes,
+            });
+        }
+        let count = length
+            .unwrap_or(max_bytes as u64)
+            .min(max_bytes as u64)
+            .min(total_bytes - offset);
+        if count == 0 {
+            return Ok(DownloadRange {
+                data: Vec::new(),
+                total_bytes,
+            });
+        }
+        let count_usize = usize::try_from(count).unwrap_or(max_bytes);
+        let extra = vec![offset.to_string(), count.to_string()];
+        let slice = self
+            .run_file_helper(
+                sandbox_id,
+                "slice",
+                path,
+                max_bytes,
+                &extra,
+                None,
+                count_usize.max(1024),
+            )
+            .await?;
+        if slice.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        if slice.exit_code != Some(0) {
+            return Err(map_helper_failure(&slice));
+        }
+        if slice.stdout_truncated || slice.stdout.len() > count_usize {
+            return Err(BackendError::Internal(
+                "slice helper returned more bytes than requested".into(),
+            ));
+        }
+        Ok(DownloadRange {
+            data: slice.stdout,
+            total_bytes,
+        })
+    }
+
+    async fn start_job(
+        &self,
+        sandbox_id: &str,
+        request: BackgroundRequest,
+    ) -> Result<BackgroundStart, BackendError> {
+        let started_at = request
+            .started_at
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|error| BackendError::Internal(format!("format timestamp: {error}")))?;
+        let input = serde_json::json!({
+            "job_id": request.job_id,
+            "command": request.command,
+            "cwd": request.cwd,
+            "env": request.env,
+            "timeout_seconds": request.timeout_secs,
+            "log_path": request.log_path,
+            "command_preview": request.command_preview,
+            "started_at": started_at,
+        });
+        let output = self.run_job_helper(sandbox_id, "start", &input).await?;
+        if output.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        if output.exit_code != Some(0) {
+            return Err(map_helper_failure(&output));
+        }
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|error| BackendError::Internal(format!("job helper output: {error}")))?;
+        let pid = payload
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or_else(|| BackendError::Internal("job helper missing pid".into()))?;
+        Ok(BackgroundStart { pid })
+    }
+
+    async fn list_jobs(&self, sandbox_id: &str) -> Result<Vec<JobInfo>, BackendError> {
+        let output = self
+            .run_job_helper(sandbox_id, "list", &serde_json::json!({}))
+            .await?;
+        if output.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        if output.exit_code != Some(0) {
+            return Err(map_helper_failure(&output));
+        }
+        let payload: JobsPayload = serde_json::from_slice(&output.stdout)
+            .map_err(|error| BackendError::Internal(format!("job list output: {error}")))?;
+        Ok(payload.jobs)
+    }
+
+    async fn kill_job(
+        &self,
+        sandbox_id: &str,
+        job_id: &str,
+    ) -> Result<KillJobResult, BackendError> {
+        let output = self
+            .run_job_helper(sandbox_id, "kill", &serde_json::json!({"job_id": job_id}))
+            .await?;
+        if output.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        if output.exit_code != Some(0) {
+            return Err(map_helper_failure(&output));
+        }
+        let result: KillJobResult = serde_json::from_slice(&output.stdout)
+            .map_err(|error| BackendError::Internal(format!("job kill output: {error}")))?;
+        Ok(result)
+    }
+
+    async fn list_dir(
+        &self,
+        sandbox_id: &str,
+        path: Option<&str>,
+        long: bool,
+    ) -> Result<DirectoryListing, BackendError> {
+        let extra = vec![if long { "1".to_owned() } else { "0".to_owned() }];
+        let output = self
+            .run_file_helper(
+                sandbox_id,
+                "list",
+                path.unwrap_or(""),
+                1000,
+                &extra,
+                None,
+                1024 * 1024,
+            )
+            .await?;
+        if output.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        if output.exit_code != Some(0) {
+            return Err(map_helper_failure(&output));
+        }
+        let listing: DirectoryListing = serde_json::from_slice(&output.stdout)
+            .map_err(|error| BackendError::Internal(format!("list helper output: {error}")))?;
+        Ok(listing)
     }
 
     async fn destroy(&self, sandbox_id: &str) -> Result<bool, BackendError> {
@@ -890,6 +1420,7 @@ fn map_helper_failure(output: &AttachedOutput) -> BackendError {
         Some(22) => BackendError::Invalid("invalid path".into()),
         Some(21) => BackendError::Invalid("target is not a regular file".into()),
         Some(27) => BackendError::FileTooLarge,
+        Some(28) => BackendError::JobNotFound,
         code => BackendError::Internal(format!(
             "file transfer helper failed (exit {}): {}",
             code.map_or_else(|| "signal".to_owned(), |c| c.to_string()),
@@ -1292,6 +1823,8 @@ mod tests {
             cwd: "/workspace".into(),
             timeout_secs: 10,
             capture_limit_bytes: 1024,
+            env: BTreeMap::new(),
+            full_log_path: Some(".airlock/exec/test.log".into()),
         };
         let _ = encode_base64(b"abc");
     }
