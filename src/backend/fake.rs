@@ -329,20 +329,16 @@ impl SandboxBackend for FakeBackend {
     async fn list_jobs(&self, sandbox_id: &str) -> Result<Vec<JobInfo>, BackendError> {
         let state = self.state.lock().unwrap();
         Self::require_sandbox(&state, sandbox_id)?;
-        let mut jobs: Vec<JobInfo> = state
-            .jobs
-            .get(sandbox_id)
-            .map(|jobs| {
-                jobs.values()
-                    .map(|job| {
-                        let mut info = job.info.clone();
-                        info.status.clone_from(&job.status);
-                        info.exit_code = job.exit_code;
-                        info
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut jobs: Vec<JobInfo> = state.jobs.get(sandbox_id).map_or_else(Vec::new, |jobs| {
+            jobs.values()
+                .map(|job| {
+                    let mut info = job.info.clone();
+                    info.status.clone_from(&job.status);
+                    info.exit_code = job.exit_code;
+                    info
+                })
+                .collect()
+        });
         jobs.sort_by(|a, b| {
             a.started_at
                 .cmp(&b.started_at)
