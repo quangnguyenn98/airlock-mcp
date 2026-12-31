@@ -7,12 +7,13 @@
 //! `ValidatingAdmissionPolicy` in `deploy/kustomize`.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, EmptyDirVolumeSource, EnvVar, Pod, PodSecurityContext,
+    Capabilities, Container, EmptyDirVolumeSource, EnvVar, Namespace, Pod, PodSecurityContext,
     ResourceRequirements, SeccompProfile, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -21,33 +22,123 @@ use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
 use kube::{Api, Client};
 use serde::Deserialize;
 use time::OffsetDateTime;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{
-    ANNOTATION_USER_LABEL, BackendError, BackendStatus, BackgroundRequest, BackgroundStart,
-    CONTAINER_NAME, CreateRequest, CreateResult, DirectoryListing, DownloadRange, ExecRequest,
-    ExecResult, ExistingSandbox, JobInfo, KillJobResult, LABEL_MANAGED_BY, LABEL_NAME,
-    LABEL_NETWORK, LABEL_SANDBOX_ID, MANAGED_BY_VALUE, NetworkMode, RUNTIME_CLASS, ResourceLimits,
-    SANDBOX_CAPABILITIES, SANDBOX_NAME_VALUE, SandboxBackend,
+    ADMISSION_POLICY_ENFORCED, ANNOTATION_USER_LABEL, BackendError, BackendStatus,
+    BackgroundRequest, BackgroundStart, CONTAINER_NAME, CreateRequest, CreateResult,
+    DirectoryListing, DownloadRange, ExecRequest, ExecResult, ExistingSandbox, JobInfo,
+    KillJobResult, LABEL_ADMISSION_POLICY, LABEL_MANAGED_BY, LABEL_NAME, LABEL_NETWORK,
+    LABEL_SANDBOX_ID, MANAGED_BY_VALUE, MAX_EXEC_LOG_BYTES, MAX_EXEC_LOG_FILES, NetworkMode,
+    RUNTIME_CLASS, ResourceLimits, SANDBOX_CAPABILITIES, SANDBOX_NAME_VALUE, SandboxBackend,
 };
 
 const SANDBOX_CONTAINER_NAME: &str = CONTAINER_NAME;
 const POD_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
 const EXEC_GRACE_SECONDS: u64 = 10;
+const EXEC_DRAIN_GRACE: Duration = Duration::from_secs(5);
+const HOST_TIMEOUT_COLLECT_GRACE: Duration = Duration::from_secs(2);
+const EXEC_KILL_AFTER_SECONDS: u32 = 5;
 const HELPER_CAPTURE_LIMIT: usize = 4096;
+const TIMEOUT_MARKER_CONTENT: &str = "timeout";
 
-/// Shell wrapper for `sandbox_exec`.
-///
-/// `$1` is the absolute working directory, `$2` the command, `$3` the timeout
-/// in seconds. The wrapper enforces the workspace boundary again inside the
-/// sandbox (defense in depth against a stale manager check) and wraps the
-/// command in GNU `timeout` so processes are killed when the deadline passes.
-const EXEC_WRAPPER: &str = r#"set -u
+/// Python watchdog for `sandbox_exec`. Arguments: timeout seconds, timeout
+/// marker path, kill-after grace seconds, command argv. Writes the marker file
+/// atomically only when the deadline actually fires, then sends TERM to the
+/// command process group and KILL after the grace period. Keeps stdout/stderr
+/// clean (the marker is a sidecar file) and returns 124 when timed out.
+const EXEC_TIMEOUT_SCRIPT: &str = r#"import os, signal, subprocess, sys
+
+timeout_secs = float(sys.argv[1])
+marker = sys.argv[2]
+kill_after = float(sys.argv[3])
+argv = sys.argv[4:]
+
+proc = subprocess.Popen(argv, start_new_session=True)
+timed_out = False
+try:
+    rc = proc.wait(timeout=timeout_secs)
+except subprocess.TimeoutExpired:
+    timed_out = True
+    tmp = marker + ".tmp"
+    try:
+        with open(tmp, "w") as handle:
+            handle.write("timeout\n")
+        os.replace(tmp, marker)
+    except OSError:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        rc = proc.wait(timeout=kill_after)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        rc = proc.wait()
+if timed_out:
+    sys.exit(124)
+if rc < 0:
+    sys.exit(128 - rc)
+sys.exit(rc)
+"#;
+
+/// Python helper that prunes oldest `.airlock/exec/*.log` files down to the
+/// configured file count and total byte bounds, never deleting the current
+/// retained log. Arguments: directory, current log path, max files, max bytes.
+const EXEC_LOG_PRUNE_SCRIPT: &str = r#"import os, stat, sys
+
+directory = sys.argv[1]
+current = os.path.abspath(sys.argv[2])
+max_files = int(sys.argv[3])
+max_bytes = int(sys.argv[4])
+
+entries = []
+try:
+    names = os.listdir(directory)
+except OSError:
+    sys.exit(0)
+for name in names:
+    if not name.endswith(".log"):
+        continue
+    path = os.path.join(directory, name)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        continue
+    if not stat.S_ISREG(st.st_mode):
+        continue
+    absolute = os.path.abspath(path)
+    entries.append((st.st_mtime_ns, absolute, st.st_size, absolute == current))
+entries.sort(key=lambda item: (-item[0], item[1]))
+total = sum(item[2] for item in entries)
+count = len(entries)
+for index in range(len(entries) - 1, -1, -1):
+    if count <= max_files and total <= max_bytes:
+        break
+    _, path, size, is_current = entries[index]
+    if is_current:
+        continue
+    try:
+        os.unlink(path)
+    except OSError:
+        continue
+    count -= 1
+    total -= size
+"#;
+
+const EXEC_WRAPPER_TEMPLATE: &str = r#"set -u
 cwd="$1"
 cmd="$2"
 timeout_secs="$3"
 log_rel="$4"
+capture_limit="$5"
+max_log_files="$6"
+max_log_bytes="$7"
 real="$(realpath -m -- "$cwd" 2>/dev/null)" || { echo "sandbox-mcp: invalid working directory" >&2; exit 125; }
 case "$real" in
   /workspace|/workspace/*) ;;
@@ -58,14 +149,36 @@ case "$log_rel" in
   .airlock/exec/*.log) ;;
   *) echo "sandbox-mcp: invalid exec log path" >&2; exit 127 ;;
 esac
+case "$capture_limit" in ''|*[!0-9]*) echo "sandbox-mcp: invalid capture limit" >&2; exit 127 ;; esac
+case "$max_log_files" in ''|*[!0-9]*) echo "sandbox-mcp: invalid log retention" >&2; exit 127 ;; esac
+case "$max_log_bytes" in ''|*[!0-9]*) echo "sandbox-mcp: invalid log retention" >&2; exit 127 ;; esac
 log="/workspace/$log_rel"
+marker="/workspace/${log_rel%.log}.timeout"
 mkdir -p /workspace/.airlock/exec
+rm -f -- "$log" "$marker" 2>/dev/null || true
 exec 3>&1 4>&2
-timeout --kill-after=5s --signal=TERM "${timeout_secs}s" bash -lc "$cmd" > >(tee -a -- "$log" >&3) 2> >(tee -a -- "$log" >&4)
+python3 -I -B -c '__EXEC_TIMEOUT_SCRIPT__' "$timeout_secs" "$marker" __EXEC_KILL_AFTER__ bash -lc "$cmd" > >(tee -a -- "$log" >&3) 2> >(tee -a -- "$log" >&4)
 status=$?
 wait
+if [ -f "$log" ]; then
+  size="$(wc -c < "$log" 2>/dev/null || echo 0)"
+  size="${size//[^0-9]/}"
+  size="${size:-0}"
+  if [ "$size" -le "$capture_limit" ]; then
+    rm -f -- "$log" 2>/dev/null || true
+  fi
+fi
+python3 -I -B -c '__EXEC_LOG_PRUNE_SCRIPT__' "/workspace/.airlock/exec" "$log" "$max_log_files" "$max_log_bytes" >/dev/null 2>&1 || true
 exit "$status"
 "#;
+
+/// Render the exec wrapper with the embedded watchdog and log-pruning helpers.
+fn exec_wrapper() -> String {
+    EXEC_WRAPPER_TEMPLATE
+        .replace("__EXEC_TIMEOUT_SCRIPT__", EXEC_TIMEOUT_SCRIPT)
+        .replace("__EXEC_LOG_PRUNE_SCRIPT__", EXEC_LOG_PRUNE_SCRIPT)
+        .replace("__EXEC_KILL_AFTER__", &EXEC_KILL_AFTER_SECONDS.to_string())
+}
 
 /// Python helper for upload/download. It walks path components from the
 /// workspace root with `O_NOFOLLOW` + `dir_fd` so symlinks and `..` cannot
@@ -465,10 +578,36 @@ pub struct KubernetesGvisorBackend {
 impl KubernetesGvisorBackend {
     /// Build a backend from the default Kubernetes client configuration
     /// (in-cluster service account or kubeconfig).
+    ///
+    /// Fails closed before serving or adopting sandboxes unless the configured
+    /// sandbox namespace exists and carries
+    /// `sandbox-mcp.io/admission-policy=enforced`, proving the admission
+    /// policy binding covers it.
     pub async fn new(config: KubernetesConfig) -> Result<Self, BackendError> {
         let client = Client::try_default()
             .await
             .map_err(|e| BackendError::Kubernetes(format!("client configuration: {e}")))?;
+        let namespaces = Api::<Namespace>::all(client.clone());
+        let namespace = namespaces.get(&config.namespace).await.map_err(|error| {
+            let detail = match &error {
+                kube::Error::Api(api_error) => {
+                    format!("{} (status {})", api_error.message, api_error.code)
+                }
+                other => other.to_string(),
+            };
+            BackendError::Kubernetes(format!(
+                "admission policy guard: cannot read namespace {:?}: {}",
+                config.namespace,
+                bounded_preview(&detail, 300)
+            ))
+        })?;
+        check_admission_policy_label(&config.namespace, namespace.metadata.labels.as_ref())?;
+        info!(
+            event = "admission_policy_verified",
+            namespace = %config.namespace,
+            label = %format!("{LABEL_ADMISSION_POLICY}={ADMISSION_POLICY_ENFORCED}"),
+            "sandbox namespace admission-policy label verified"
+        );
         Ok(Self::from_client(client, config))
     }
 
@@ -609,8 +748,18 @@ impl KubernetesGvisorBackend {
         let stderr = attached
             .stderr()
             .ok_or_else(|| BackendError::Internal("exec stderr not attached".into()))?;
-        let stdout_task = tokio::spawn(read_capped(stdout, capture_limit));
-        let stderr_task = tokio::spawn(read_capped(stderr, capture_limit));
+        let stdout_capture = Arc::new(StdMutex::new(CaptureBuffer::default()));
+        let stderr_capture = Arc::new(StdMutex::new(CaptureBuffer::default()));
+        let stdout_task = tokio::spawn(read_capped(
+            stdout,
+            capture_limit,
+            Arc::clone(&stdout_capture),
+        ));
+        let stderr_task = tokio::spawn(read_capped(
+            stderr,
+            capture_limit,
+            Arc::clone(&stderr_capture),
+        ));
 
         let stdin_task = match (attached.stdin(), stdin_data) {
             (Some(mut writer), Some(data)) => {
@@ -642,15 +791,29 @@ impl KubernetesGvisorBackend {
             }
         };
 
-        // Dropping AttachedProcess aborts the background websocket task, which
-        // closes the remote stream and releases the reader tasks.
-        drop(attached);
-        if let Some(task) = stdin_task {
-            task.abort();
+        if host_timed_out {
+            // The remote process may still be running. Closing the attach
+            // stream unblocks the reader tasks; collect whatever was already
+            // queued with a bounded grace timeout.
+            drop(attached);
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
+            drain_capture_tasks(stdout_task, stderr_task, HOST_TIMEOUT_COLLECT_GRACE).await;
+        } else {
+            // Drain queued stdout/stderr frames while the kube-rs websocket
+            // pump is still alive. Dropping AttachedProcess first aborts the
+            // pump and can lose output from commands that print a lot and
+            // exit immediately.
+            drain_capture_tasks(stdout_task, stderr_task, EXEC_DRAIN_GRACE).await;
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
+            drop(attached);
         }
 
-        let (stdout, stdout_truncated) = collect_reader(stdout_task).await;
-        let (stderr, stderr_truncated) = collect_reader(stderr_task).await;
+        let (stdout, stdout_truncated) = snapshot_capture(&stdout_capture);
+        let (stderr, stderr_truncated) = snapshot_capture(&stderr_capture);
         let duration = started.elapsed();
 
         if host_timed_out {
@@ -739,6 +902,35 @@ impl KubernetesGvisorBackend {
             capture_limit,
         )
         .await
+    }
+
+    async fn timeout_marker_present(
+        &self,
+        pod_name: &str,
+        marker_rel: &str,
+    ) -> Result<bool, BackendError> {
+        let argv = vec![
+            "python3".to_owned(),
+            "-I".to_owned(),
+            "-B".to_owned(),
+            "-c".to_owned(),
+            FILE_HELPER_SCRIPT.to_owned(),
+            "download".to_owned(),
+            "/workspace".to_owned(),
+            marker_rel.to_owned(),
+            "64".to_owned(),
+        ];
+        let output = self
+            .run_attached(pod_name, argv, None, HELPER_TIMEOUT, HELPER_CAPTURE_LIMIT)
+            .await?;
+        if output.timed_out {
+            return Err(BackendError::Timeout);
+        }
+        match output.exit_code {
+            Some(0) => Ok(parse_timeout_marker(&output.stdout)),
+            Some(2) => Ok(false),
+            _ => Err(map_helper_failure(&output)),
+        }
     }
 
     async fn run_job_helper(
@@ -870,6 +1062,7 @@ impl SandboxBackend for KubernetesGvisorBackend {
             .full_log_path
             .clone()
             .unwrap_or_else(|| ".airlock/exec/default.log".into());
+        let marker_rel = timeout_marker_path(&log_rel);
         let mut argv = Vec::new();
         if !request.env.is_empty() {
             argv.push("env".to_owned());
@@ -880,12 +1073,15 @@ impl SandboxBackend for KubernetesGvisorBackend {
         argv.extend([
             "bash".to_owned(),
             "-lc".to_owned(),
-            EXEC_WRAPPER.to_owned(),
+            exec_wrapper(),
             "sandbox-mcp".to_owned(),
             request.cwd.clone(),
             request.command.clone(),
             request.timeout_secs.to_string(),
             log_rel,
+            request.capture_limit_bytes.to_string(),
+            MAX_EXEC_LOG_FILES.to_string(),
+            MAX_EXEC_LOG_BYTES.to_string(),
         ]);
         let remote_timeout = Duration::from_secs(request.timeout_secs);
         let host_timeout = remote_timeout + Duration::from_secs(EXEC_GRACE_SECONDS);
@@ -898,11 +1094,18 @@ impl SandboxBackend for KubernetesGvisorBackend {
                 request.capture_limit_bytes,
             )
             .await?;
+        let host_timed_out = output.timed_out;
         let mut result = output.into_exec_result();
-        if matches!(result.exit_code, Some(124))
-            || (matches!(result.exit_code, Some(137)) && result.duration >= remote_timeout)
-        {
-            result.timed_out = true;
+        if !host_timed_out && result.exit_code == Some(124) {
+            // Exit 124 is ambiguous (GNU/traditional timeout status or a
+            // command that legitimately exited 124). Only consult the sidecar
+            // marker in this ambiguous case; common exits need no extra
+            // roundtrip and exit 137 (OOM/SIGKILL) is never classified as a
+            // timeout.
+            let marker_present = self.timeout_marker_present(&pod_name, &marker_rel).await?;
+            result.timed_out = classify_timed_out(host_timed_out, result.exit_code, marker_present);
+        } else {
+            result.timed_out = classify_timed_out(host_timed_out, result.exit_code, false);
         }
         Ok(result)
     }
@@ -1416,39 +1619,64 @@ pub fn build_sandbox_pod(spec: &SandboxPodSpec) -> Pod {
     }
 }
 
-async fn read_capped<R>(mut reader: R, limit: usize) -> (Vec<u8>, bool)
+#[derive(Debug, Default)]
+struct CaptureBuffer {
+    data: Vec<u8>,
+    truncated: bool,
+}
+
+type SharedCapture = Arc<StdMutex<CaptureBuffer>>;
+
+async fn read_capped<R>(mut reader: R, limit: usize, capture: SharedCapture)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt as _;
-    let mut output = Vec::new();
     let mut buffer = [0u8; 8192];
-    let mut truncated = false;
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                if output.len() < limit {
-                    let take = (limit - output.len()).min(read);
-                    output.extend_from_slice(&buffer[..take]);
+                let mut capture = capture.lock().unwrap_or_else(PoisonError::into_inner);
+                if capture.data.len() < limit {
+                    let take = (limit - capture.data.len()).min(read);
+                    capture.data.extend_from_slice(&buffer[..take]);
                     if take < read {
-                        truncated = true;
+                        capture.truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    capture.truncated = true;
                 }
             }
         }
     }
-    (output, truncated)
 }
 
-async fn collect_reader(mut task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
-    if let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(2), &mut task).await {
-        result
-    } else {
-        task.abort();
-        (Vec::new(), false)
+fn snapshot_capture(capture: &SharedCapture) -> (Vec<u8>, bool) {
+    let capture = capture.lock().unwrap_or_else(PoisonError::into_inner);
+    (capture.data.clone(), capture.truncated)
+}
+
+/// Wait up to `grace` for both capture tasks to finish, then abort any task
+/// still running. Captured bytes are stored in `SharedCapture`, so partial
+/// output remains available even when a task is aborted.
+async fn drain_capture_tasks(
+    mut stdout_task: tokio::task::JoinHandle<()>,
+    mut stderr_task: tokio::task::JoinHandle<()>,
+    grace: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + grace;
+    let _ = tokio::time::timeout_at(deadline, async {
+        let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+    })
+    .await;
+    if !stdout_task.is_finished() {
+        stdout_task.abort();
+        let _ = stdout_task.await;
+    }
+    if !stderr_task.is_finished() {
+        stderr_task.abort();
+        let _ = stderr_task.await;
     }
 }
 
@@ -1533,6 +1761,53 @@ fn map_kube_error(error: kube::Error) -> BackendError {
         kube::Error::Api(api_error) if api_error.code == 404 => BackendError::NotFound,
         other => BackendError::Kubernetes(bounded_preview(&other.to_string(), 400)),
     }
+}
+
+/// Pure admission-policy label check: the sandbox namespace must carry
+/// `sandbox-mcp.io/admission-policy=enforced`. Missing, wrong, or unexpected
+/// values fail closed with a clear startup error.
+fn check_admission_policy_label(
+    namespace: &str,
+    labels: Option<&BTreeMap<String, String>>,
+) -> Result<(), BackendError> {
+    match labels
+        .and_then(|labels| labels.get(LABEL_ADMISSION_POLICY))
+        .map(String::as_str)
+    {
+        Some(value) if value == ADMISSION_POLICY_ENFORCED => Ok(()),
+        Some(value) => Err(BackendError::Kubernetes(format!(
+            "admission policy guard: namespace {namespace:?} has {LABEL_ADMISSION_POLICY}={value:?}; \
+             expected {ADMISSION_POLICY_ENFORCED:?} so the admission policy binding covers sandbox pods"
+        ))),
+        None => Err(BackendError::Kubernetes(format!(
+            "admission policy guard: namespace {namespace:?} is missing required label \
+             {LABEL_ADMISSION_POLICY}={ADMISSION_POLICY_ENFORCED:?}; refusing to start without \
+             fail-closed admission policy coverage"
+        ))),
+    }
+}
+
+/// Derive the timeout sidecar path from the exec log path.
+fn timeout_marker_path(log_rel: &str) -> String {
+    log_rel.strip_suffix(".log").map_or_else(
+        || format!("{log_rel}.timeout"),
+        |stem| format!("{stem}.timeout"),
+    )
+}
+
+fn parse_timeout_marker(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| text.trim() == TIMEOUT_MARKER_CONTENT)
+}
+
+/// Classify `timed_out` deterministically: host-side timeout wins; a wrapper
+/// exit code 124 is a timeout only when the wrapper watchdog wrote its marker.
+/// Exit 137 (OOM/SIGKILL) and other exit codes are never inferred as timeouts.
+fn classify_timed_out(
+    host_timed_out: bool,
+    exit_code: Option<i32>,
+    timeout_marker_present: bool,
+) -> bool {
+    host_timed_out || (exit_code == Some(124) && timeout_marker_present)
 }
 
 /// Sanitize a string for logs and error details: collapse control characters
@@ -1819,13 +2094,244 @@ mod tests {
 
     #[test]
     fn exec_wrapper_and_helper_script_contain_required_guards() {
-        assert!(EXEC_WRAPPER.contains("realpath -m"));
-        assert!(EXEC_WRAPPER.contains("/workspace|/workspace/*"));
-        assert!(EXEC_WRAPPER.contains("timeout --kill-after=5s"));
-        assert!(EXEC_WRAPPER.contains("bash -lc"));
+        let wrapper = exec_wrapper();
+        assert!(wrapper.contains("realpath -m"));
+        assert!(wrapper.contains("/workspace|/workspace/*"));
+        assert!(wrapper.contains("bash -lc"));
+        assert!(wrapper.contains("SIGTERM"));
+        assert!(wrapper.contains("SIGKILL"));
+        assert!(wrapper.contains("mkdir -p /workspace/.airlock/exec"));
+        assert!(wrapper.contains("capture_limit"));
+        assert!(wrapper.contains("__EXEC_LOG_PRUNE_SCRIPT__") || wrapper.contains("max_files"));
+        assert!(!wrapper.contains("__EXEC_TIMEOUT_SCRIPT__"));
+        assert!(!wrapper.contains("__EXEC_LOG_PRUNE_SCRIPT__"));
+        assert!(!wrapper.contains("__EXEC_KILL_AFTER__"));
+        assert!(wrapper.contains(&format!(
+            "\"$timeout_secs\" \"$marker\" {EXEC_KILL_AFTER_SECONDS} bash -lc"
+        )));
         assert!(FILE_HELPER_SCRIPT.contains("O_NOFOLLOW"));
         assert!(FILE_HELPER_SCRIPT.contains("dir_fd=fd"));
         assert!(FILE_HELPER_SCRIPT.contains("file too large"));
+    }
+
+    #[test]
+    fn exec_wrapper_has_valid_bash_syntax() {
+        if std::process::Command::new("bash")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let wrapper = exec_wrapper();
+        let status = std::process::Command::new("bash")
+            .args(["-n", "-c", &wrapper])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn exec_timeout_script_distinguishes_natural_exit_codes_from_real_timeout() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("sandbox-mcp-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run = |timeout: &str, kill_after: &str, command: &str, marker: &str| {
+            std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    EXEC_TIMEOUT_SCRIPT,
+                    timeout,
+                    marker,
+                    kill_after,
+                    "bash",
+                    "-lc",
+                    command,
+                ])
+                .output()
+                .unwrap()
+        };
+
+        let marker = dir.join("natural-124.timeout");
+        let output = run("5", "0.2", "exit 124", marker.to_str().unwrap());
+        assert_eq!(output.status.code(), Some(124));
+        assert!(!marker.exists());
+        assert!(!classify_timed_out(false, Some(124), false));
+
+        let marker = dir.join("natural-137.timeout");
+        let output = run("5", "0.2", "exit 137", marker.to_str().unwrap());
+        assert_eq!(output.status.code(), Some(137));
+        assert!(!marker.exists());
+        assert!(!classify_timed_out(false, Some(137), false));
+
+        let marker = dir.join("real-timeout.timeout");
+        let output = run(
+            "0.2",
+            "0.2",
+            "trap '' TERM; sleep 30",
+            marker.to_str().unwrap(),
+        );
+        assert_eq!(output.status.code(), Some(124));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"timeout\n");
+        assert!(parse_timeout_marker(&std::fs::read(&marker).unwrap()));
+        assert!(classify_timed_out(false, Some(124), true));
+
+        // Host timeout semantics: timed_out true with no exit code.
+        assert!(classify_timed_out(true, None, false));
+        assert_eq!(
+            timeout_marker_path(".airlock/exec/exec-1.log"),
+            ".airlock/exec/exec-1.timeout"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exec_log_prune_script_keeps_newest_and_protects_current() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sandbox-mcp-prune-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..4 {
+            std::fs::write(dir.join(format!("exec-{index}.log")), vec![b'x'; 4]).unwrap();
+        }
+        // Make file 0 oldest and file 3 newest.
+        let base = std::time::SystemTime::now();
+        for index in 0..4 {
+            let path = dir.join(format!("exec-{index}.log"));
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(base + Duration::from_secs(index))
+                .unwrap();
+        }
+        let current = dir.join("exec-3.log");
+        let status = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                EXEC_LOG_PRUNE_SCRIPT,
+                dir.to_str().unwrap(),
+                current.to_str().unwrap(),
+                "20",
+                "8",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Total 16 bytes > 8 bytes: prune oldest until <= 8 (keep files 2, 3).
+        assert!(!dir.join("exec-0.log").exists());
+        assert!(!dir.join("exec-1.log").exists());
+        assert!(dir.join("exec-2.log").exists());
+        assert!(dir.join("exec-3.log").exists());
+
+        // File-count bound with a huge byte allowance; current is newest.
+        for index in 4..25 {
+            std::fs::write(dir.join(format!("exec-{index}.log")), b"x").unwrap();
+        }
+        let current = dir.join("exec-24.log");
+        let status = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                EXEC_LOG_PRUNE_SCRIPT,
+                dir.to_str().unwrap(),
+                current.to_str().unwrap(),
+                &MAX_EXEC_LOG_FILES.to_string(),
+                &MAX_EXEC_LOG_BYTES.to_string(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let remaining = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+            .count();
+        assert_eq!(remaining, MAX_EXEC_LOG_FILES);
+        assert!(current.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn admission_policy_label_check_fails_closed() {
+        let labels = BTreeMap::from([(
+            LABEL_ADMISSION_POLICY.to_owned(),
+            ADMISSION_POLICY_ENFORCED.to_owned(),
+        )]);
+        assert!(check_admission_policy_label("sandbox-workloads", Some(&labels)).is_ok());
+
+        let missing = BTreeMap::from([("other".to_owned(), "x".to_owned())]);
+        let error = check_admission_policy_label("sandbox-workloads", Some(&missing)).unwrap_err();
+        assert!(
+            error.to_string().contains("missing required label"),
+            "{error}"
+        );
+
+        let wrong = BTreeMap::from([(LABEL_ADMISSION_POLICY.to_owned(), "disabled".to_owned())]);
+        let error = check_admission_policy_label("sandbox-workloads", Some(&wrong)).unwrap_err();
+        assert!(
+            error.to_string().contains("expected \"enforced\""),
+            "{error}"
+        );
+
+        assert!(check_admission_policy_label("sandbox-workloads", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn drain_capture_tasks_collects_late_frames_and_partial_output() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut stdout_writer, stdout_reader) = tokio::io::duplex(64);
+        let (mut stderr_writer, stderr_reader) = tokio::io::duplex(64);
+        let stdout_capture = Arc::new(StdMutex::new(CaptureBuffer::default()));
+        let stderr_capture = Arc::new(StdMutex::new(CaptureBuffer::default()));
+        let stdout_task =
+            tokio::spawn(read_capped(stdout_reader, 100, Arc::clone(&stdout_capture)));
+        let stderr_task =
+            tokio::spawn(read_capped(stderr_reader, 100, Arc::clone(&stderr_capture)));
+        let writer_task = tokio::spawn(async move {
+            stdout_writer.write_all(b"early").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stdout_writer.write_all(b"-late").await.unwrap();
+            stdout_writer.shutdown().await.unwrap();
+        });
+        stderr_writer.write_all(b"err").await.unwrap();
+        stderr_writer.shutdown().await.unwrap();
+        drain_capture_tasks(stdout_task, stderr_task, Duration::from_secs(1)).await;
+        writer_task.await.unwrap();
+        assert_eq!(snapshot_capture(&stdout_capture).0, b"early-late");
+        assert_eq!(snapshot_capture(&stderr_capture).0, b"err");
+
+        // A stream that stays open is bounded by the grace timeout but keeps
+        // the bytes already captured.
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let capture = Arc::new(StdMutex::new(CaptureBuffer::default()));
+        let task = tokio::spawn(read_capped(reader, 100, Arc::clone(&capture)));
+        writer.write_all(b"partial").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let idle = tokio::spawn(std::future::pending::<()>());
+        let started = std::time::Instant::now();
+        drain_capture_tasks(task, idle, Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(snapshot_capture(&capture).0, b"partial");
+        drop(writer);
     }
 
     #[test]

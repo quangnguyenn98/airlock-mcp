@@ -13,4 +13,11 @@ if git grep -n -I -i -E "$patterns" -- . ':(exclude)ci/hygiene-check.sh'; then
   exit 1
 fi
 
-echo "public hygiene check passed"
+crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+deployment_tag="$(sed -n 's|^[[:space:]]*image: ghcr.io/quangnguyenn98/sandbox-mcp:\([^[:space:]]*\)$|\1|p' deploy/kustomize/deployment.yaml | head -n1)"
+if [[ -z "$crate_version" || "$deployment_tag" != "$crate_version" ]]; then
+  echo "manifest/version drift: Cargo.toml package version '$crate_version' != deploy/kustomize/deployment.yaml base image tag '$deployment_tag'" >&2
+  exit 1
+fi
+
+echo "public hygiene check passed (version $crate_version matches deployment base tag)"

@@ -34,7 +34,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: sandbox-mcp
-          image: ghcr.io/quangnguyenn98/sandbox-mcp:0.1.0
+          image: ghcr.io/quangnguyenn98/sandbox-mcp:0.7.2
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

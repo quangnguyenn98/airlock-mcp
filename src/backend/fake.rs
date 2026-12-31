@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use super::{
     BackendError, BackendStatus, BackgroundRequest, BackgroundStart, CreateRequest, CreateResult,
     DirectoryEntry, DirectoryListing, DownloadRange, ExecRequest, ExecResult, ExistingSandbox,
-    JobInfo, KillJobResult, NetworkMode, SandboxBackend,
+    JobInfo, KillJobResult, MAX_EXEC_LOG_BYTES, MAX_EXEC_LOG_FILES, NetworkMode, SandboxBackend,
 };
 use crate::paths::validate_relative_path;
 
@@ -41,6 +41,7 @@ struct FakeState {
     next_pid: u32,
     orphans: HashSet<String>,
     exec_results: VecDeque<Result<ExecResult, BackendError>>,
+    exec_log_order: HashMap<String, VecDeque<String>>,
     create_error: Option<String>,
     destroy_error: Option<String>,
     create_calls: usize,
@@ -227,6 +228,34 @@ impl FakeBackend {
     }
 }
 
+/// Remove the oldest removable paths (never `current`) while the retained
+/// log count exceeds [`MAX_EXEC_LOG_FILES`] or the retained total exceeds
+/// [`MAX_EXEC_LOG_BYTES`]. `order` is oldest-first; removed paths are returned
+/// in removal order.
+fn select_pruned_exec_logs(
+    order: &mut VecDeque<String>,
+    current: &str,
+    mut size_of: impl FnMut(&str) -> u64,
+) -> Vec<String> {
+    let mut total: u64 = order.iter().map(|path| size_of(path)).sum();
+    let mut removed = Vec::new();
+    loop {
+        let over_count = order.len() > MAX_EXEC_LOG_FILES;
+        let over_bytes = total > MAX_EXEC_LOG_BYTES;
+        if !over_count && !over_bytes {
+            break;
+        }
+        let Some(position) = order.iter().position(|path| path != current) else {
+            break;
+        };
+        if let Some(path) = order.remove(position) {
+            total = total.saturating_sub(size_of(&path));
+            removed.push(path);
+        }
+    }
+    removed
+}
+
 #[async_trait]
 impl SandboxBackend for FakeBackend {
     async fn create(&self, request: CreateRequest) -> Result<CreateResult, BackendError> {
@@ -287,6 +316,7 @@ impl SandboxBackend for FakeBackend {
         let mut state = self.state.lock().unwrap();
         Self::require_sandbox(&state, sandbox_id)?;
         let log_path = request.full_log_path.clone();
+        let capture_limit = request.capture_limit_bytes;
         state.last_exec = Some(request);
         let result = if let Some(result) = state.exec_results.pop_front() {
             result
@@ -304,11 +334,47 @@ impl SandboxBackend for FakeBackend {
         if let (Ok(raw), Some(log_path)) = (&result, log_path) {
             let mut combined = raw.stdout.clone();
             combined.extend_from_slice(&raw.stderr);
-            state
-                .files
-                .entry(sandbox_id.to_owned())
-                .or_default()
-                .insert(log_path, combined);
+            let would_truncate =
+                raw.stdout_truncated || raw.stderr_truncated || combined.len() > capture_limit;
+            if would_truncate {
+                state
+                    .files
+                    .entry(sandbox_id.to_owned())
+                    .or_default()
+                    .insert(log_path.clone(), combined);
+                let mut order = state.exec_log_order.remove(sandbox_id).unwrap_or_default();
+                if let Some(position) = order.iter().position(|path| path == &log_path) {
+                    order.remove(position);
+                }
+                order.push_back(log_path.clone());
+                let sizes: HashMap<String, u64> =
+                    state
+                        .files
+                        .get(sandbox_id)
+                        .map_or_else(HashMap::new, |files| {
+                            files
+                                .iter()
+                                .map(|(path, data)| (path.clone(), data.len() as u64))
+                                .collect()
+                        });
+                let removed = select_pruned_exec_logs(&mut order, &log_path, |path| {
+                    sizes.get(path).copied().unwrap_or(0)
+                });
+                state.exec_log_order.insert(sandbox_id.to_owned(), order);
+                if let Some(files) = state.files.get_mut(sandbox_id) {
+                    for path in removed {
+                        files.remove(&path);
+                    }
+                }
+            } else {
+                // Mirror the wrapper: a small output leaves no retained log.
+                if let Some(files) = state.files.get_mut(sandbox_id) {
+                    files.remove(&log_path);
+                }
+                if let Some(order) = state.exec_log_order.get_mut(sandbox_id) {
+                    order.retain(|path| path != &log_path);
+                }
+            }
         }
         result
     }
@@ -575,6 +641,7 @@ impl SandboxBackend for FakeBackend {
         let existed = state.sandboxes.remove(sandbox_id).is_some();
         state.files.remove(sandbox_id);
         state.jobs.remove(sandbox_id);
+        state.exec_log_order.remove(sandbox_id);
         state
             .extra_existing
             .retain(|pod| pod.sandbox_id.as_deref() != Some(sandbox_id));
@@ -619,6 +686,7 @@ impl SandboxBackend for FakeBackend {
         if removed_sandbox && let Some(id) = sandbox.sandbox_id.as_deref() {
             state.files.remove(id);
             state.jobs.remove(id);
+            state.exec_log_order.remove(id);
         }
         Ok(removed_extra || removed_sandbox)
     }
@@ -640,6 +708,7 @@ impl SandboxBackend for FakeBackend {
             state.orphans.remove(id);
             state.files.remove(id);
             state.jobs.remove(id);
+            state.exec_log_order.remove(id);
         }
         Ok(deleted)
     }
@@ -648,6 +717,7 @@ impl SandboxBackend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[tokio::test]
     async fn fake_backend_lifecycle_and_files() {
@@ -679,5 +749,116 @@ mod tests {
         ));
         assert!(backend.destroy("sbx-1").await.unwrap());
         assert!(!backend.destroy("sbx-1").await.unwrap());
+    }
+
+    async fn create_fake(backend: &FakeBackend) {
+        backend
+            .create(CreateRequest {
+                sandbox_id: "sbx-1".into(),
+                label: None,
+                network: NetworkMode::Public,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn exec_request(log: &str, capture_limit: usize) -> ExecRequest {
+        ExecRequest {
+            command: "x".into(),
+            cwd: "/workspace".into(),
+            timeout_secs: 10,
+            capture_limit_bytes: capture_limit,
+            env: BTreeMap::new(),
+            full_log_path: Some(log.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_log_retained_only_when_output_exceeds_capture_limit() {
+        let backend = FakeBackend::new();
+        create_fake(&backend).await;
+
+        backend.push_exec_result(Ok(ExecResult {
+            exit_code: Some(0),
+            stdout: b"small".to_vec(),
+            stderr: b"err".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: false,
+            duration: Duration::from_millis(1),
+        }));
+        backend
+            .exec("sbx-1", exec_request(".airlock/exec/exec-small.log", 100))
+            .await
+            .unwrap();
+        assert!(matches!(
+            backend
+                .download("sbx-1", ".airlock/exec/exec-small.log", 1024)
+                .await,
+            Err(BackendError::FileNotFound)
+        ));
+
+        backend.push_exec_result(Ok(ExecResult {
+            exit_code: Some(0),
+            stdout: b"0123456789ABCDEF".to_vec(),
+            stderr: b"ERR".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: false,
+            duration: Duration::from_millis(1),
+        }));
+        let request = exec_request(".airlock/exec/exec-big.log", 10);
+        backend.exec("sbx-1", request).await.unwrap();
+        let log = backend
+            .download("sbx-1", ".airlock/exec/exec-big.log", 1024)
+            .await
+            .unwrap();
+        assert_eq!(log, b"0123456789ABCDEFERR");
+    }
+
+    #[tokio::test]
+    async fn exec_log_retention_bounds_file_count_and_total_bytes() {
+        let backend = FakeBackend::new();
+        create_fake(&backend).await;
+        for index in 0..25 {
+            backend.push_exec_result(Ok(ExecResult {
+                exit_code: Some(0),
+                stdout: vec![b'x'; 16],
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                timed_out: false,
+                duration: Duration::from_millis(1),
+            }));
+            let log = format!(".airlock/exec/exec-{index:02}.log");
+            backend.exec("sbx-1", exec_request(&log, 10)).await.unwrap();
+        }
+        for index in 0..5 {
+            let old = format!(".airlock/exec/exec-{index:02}.log");
+            assert!(matches!(
+                backend.download("sbx-1", &old, 1024).await,
+                Err(BackendError::FileNotFound)
+            ));
+        }
+        for index in 5..25 {
+            let kept = format!(".airlock/exec/exec-{index:02}.log");
+            assert_eq!(
+                backend.download("sbx-1", &kept, 1024).await.unwrap(),
+                vec![b'x'; 16]
+            );
+        }
+
+        // Pure retention check: 4 x 10 MiB exceeds 32 MiB even though the
+        // file count is under 20; the newest (current) is never removed.
+        let mut order: VecDeque<String> = (0..4).map(|i| format!("log-{i}")).collect();
+        let removed = select_pruned_exec_logs(&mut order, "log-3", |_| 10 * 1024 * 1024);
+        assert_eq!(removed, vec!["log-0".to_owned()]);
+        assert_eq!(order.len(), 3);
+        // A single oversized current log is still retained.
+        let mut only_current = VecDeque::from(["log-current".to_owned()]);
+        let removed =
+            select_pruned_exec_logs(&mut only_current, "log-current", |_| MAX_EXEC_LOG_BYTES + 1);
+        assert_eq!(removed, Vec::<String>::new());
+        assert_eq!(only_current.len(), 1);
     }
 }

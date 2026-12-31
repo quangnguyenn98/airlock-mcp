@@ -27,7 +27,9 @@ It shows the minimum changes needed on top of the base in `deploy/kustomize/`.
 
 3. **Pinned image digests**: replace the `sha256:000...` placeholders in
    `kustomization.yaml` (server image) and `patch-sandbox-image.yaml` (sandbox
-   image) with the release digests. The sandbox image value in
+   image) with the release digests. The base Deployment image tag tracks the
+   crate version, but overlays must pin the server image by digest. The sandbox
+   image value in
    `sandbox-mcp-config` is also the only image allowed by the
    `ValidatingAdmissionPolicy`.
 

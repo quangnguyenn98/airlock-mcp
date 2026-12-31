@@ -60,13 +60,20 @@ See [docs/threat-model.md](docs/threat-model.md) for the detailed model.
 - Root inside the sandbox is intentional (package installation) and limited to
   the ephemeral gVisor container.
 - Admission fails closed without `runtimeClassName: gvisor`; `runc` is never an
-  accepted fallback.
+  accepted fallback. The server also fails closed at startup unless the
+  sandbox namespace carries `sandbox-mcp.io/admission-policy=enforced`, which
+  the admission policy binding selects (the policy enforces a defined Pod field
+  subset; gVisor and Pod Security admission remain defense in depth).
 - Bearer tokens are compared in constant time against every configured token;
-  missing/invalid tokens get a generic `401`; token values and `Authorization`
+  `parse_bearer` trims surrounding optional whitespace around the credential.
+  Under the failed-auth throttle threshold missing/invalid tokens get a generic
+  `401`; beyond it (default 60 failures/min, `0` disables) they get `429` with
+  `Retry-After` and JSON `RATE_LIMITED` and per-request `auth_failed` warnings
+  are suppressed; valid tokens are unaffected. Token values and `Authorization`
   headers are never logged. Optional multi-token identities carry a `token_id`
   into logs/metrics and can have per-token rate limits (`429` with
   `Retry-After` and JSON `RATE_LIMITED`). Config is read once at startup, so
-  token rotation requires a pod restart; rate-limit buckets are in-memory per
-  replica and reset on restart.
+  token rotation requires a pod restart; rate-limit buckets are in-process
+  memory and reset on restart.
 - This is a single-operator design, not a hardened multi-tenant sandbox
   service.

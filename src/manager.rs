@@ -207,6 +207,8 @@ pub struct CreateOutput {
     #[serde(with = "time::serde::rfc3339")]
     pub max_lifetime_expires_at: OffsetDateTime,
     pub limits: ResourceLimits,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Result of `sandbox_exec`.
@@ -651,6 +653,15 @@ impl SandboxManager {
             idle_expires_at: now_wall + time_duration(idle_remaining),
             max_lifetime_expires_at: now_wall + time_duration(max_remaining),
             limits: self.config.limits.clone(),
+            hint: if self.config.max_sandboxes > 1 {
+                Some(
+                    "multiple sandboxes may be active: pass the returned sandbox_id to subsequent \
+                     tool calls; omitting sandbox_id returns AMBIGUOUS_SANDBOX"
+                        .to_owned(),
+                )
+            } else {
+                None
+            },
         }
     }
 
@@ -3163,6 +3174,7 @@ mod tests {
             idle_expires_at: now + time::Duration::seconds(1800),
             max_lifetime_expires_at: now + time::Duration::seconds(14_400),
             limits: ResourceLimits::default(),
+            hint: None,
         };
         let value = serde_json::to_value(&create).unwrap();
         let created_at = value["created_at"].as_str().expect("timestamp string");
@@ -3983,6 +3995,22 @@ mod tests {
             .unwrap();
         assert_eq!(beta.label.as_deref(), Some("beta"));
         assert_eq!(beta.network, NetworkMode::Public);
+        let hint = first.hint.clone().expect("multi-sandbox create hint");
+        assert!(hint.contains("sandbox_id"), "{hint}");
+        assert!(hint.contains("AMBIGUOUS_SANDBOX"), "{hint}");
+        // The hint is additive JSON and survives serialization.
+        let value = serde_json::to_value(&first).unwrap();
+        assert!(value["hint"].as_str().unwrap().contains("sandbox_id"));
+
+        // max_sandboxes=1 omits the hint entirely from serialized output.
+        let single_backend = StdArc::new(FakeBackend::new());
+        let single = test_manager_with(StdArc::clone(&single_backend), |_| {});
+        let created = single.create(None, None).await.unwrap();
+        assert!(created.hint.is_none());
+        let value = serde_json::to_value(&created).unwrap();
+        assert!(value.get("hint").is_none(), "{value}");
+        let reset = single.reset(None).await.unwrap();
+        assert!(reset.hint.is_none());
     }
 
     #[tokio::test]

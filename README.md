@@ -16,7 +16,8 @@ has an immutable network mode: `public`
 sandbox with the same label/network, `sandbox_extend` explicitly extends the
 idle TTL, and surviving sandboxes are re-adopted after a server restart.
 `sandbox_exec` supports per-call environment variables, remembered working
-directories, detached background jobs, and full-output logs on truncation;
+directories, detached background jobs, and full-output logs retained only when
+output is truncated (bounded to the newest 20 logs / 32 MiB);
 `sandbox_download` supports byte-range slicing; `sandbox_ls` lists workspace
 directories. v0.7.0 adds optional multi-token identities with per-token
 rate limiting while keeping the legacy single-token configuration unchanged.
@@ -30,7 +31,7 @@ by any agent framework; any MCP Streamable HTTP client with bearer auth works.
 
 ## Status
 
-Early development (`v0.7.1`). APIs, manifests, and limits may still change.
+Early development (`v0.7.2`). APIs, manifests, and limits may still change.
 
 ## Design at a glance
 
@@ -58,11 +59,19 @@ Early development (`v0.7.1`). APIs, manifests, and limits may still change.
   only through size-limited `sandbox_upload` and `sandbox_download` (with
   optional byte-range slicing). Exec output truncation logs and background job
   records/logs stay inside the sandbox workspace.
-- **Fail closed**: a ValidatingAdmissionPolicy enforces the full sandbox Pod
-  contract on CREATE and UPDATE, rejecting missing `runtimeClassName: gvisor`,
-  host ports, env/secret references, image pull secrets, placement overrides,
-  non-default DNS, and missing/invalid `sandbox-mcp.io/network` labels. Plain
-  `runc` is never accepted as a fallback.
+- **Fail closed**: the sandbox namespace carries
+  `sandbox-mcp.io/admission-policy: "enforced"`; a ValidatingAdmissionPolicy
+  binding selects namespaces with that label (Deny + Audit) to enforce the
+  sandbox Pod contract on CREATE and UPDATE, rejecting missing
+  `runtimeClassName: gvisor`, host ports, env/secret references, image pull
+  secrets, placement overrides, non-default DNS, and missing/invalid
+  `sandbox-mcp.io/network` labels. The server verifies the namespace exists
+  with that label at startup and fails closed before adopting sandboxes or
+  serving otherwise. Plain `runc` is never accepted as a fallback. The policy
+  enforces a defined subset of Pod fields (it does not explicitly constrain
+  every field such as `hostUsers`, `shareProcessNamespace`, `hostAliases`,
+  affinity/schedulingGates, or volumeMount paths); gVisor plus baseline PSA
+  provide defense in depth.
 - **Auth identities and rate limiting**: the legacy single bearer token is an
   implicit identity with id `default`; optional JSON multi-token config
   assigns per-client ids and per-token per-minute limits (global default
@@ -84,7 +93,8 @@ MCP client (for example an agent runtime)
   ▼
 sandbox-mcp Pod (namespace: sandbox-mcp, non-root, read-only rootfs)
   │  Kubernetes API, scoped Role in sandbox-workloads only:
-  │  pods get/list/watch/create/delete, pods/exec create/get, pods/log get
+  │  pods get/list/watch/create/delete, pods/exec create/get, pods/log get;
+  │  ClusterRole grants get on its own namespace only (resourceNames)
   ▼
 sandbox Pod (namespace: sandbox-workloads)
   - runtimeClassName: gvisor, restartPolicy: Never
@@ -99,10 +109,15 @@ sandbox Pod (namespace: sandbox-workloads)
 Requests to `/mcp` require a bearer token (constant-time comparison across
 every configured token identity; the legacy single token is id `default`).
 Authenticated `/mcp` requests may also be rate-limited per token when
-configured. The
+configured; unauthenticated failures are throttled by a separate process-local
+bucket (default 60/min). The
 control namespace is labeled Pod Security `restricted`; the sandbox namespace
 is `baseline` because sandboxes intentionally run as root *inside* gVisor,
 with the stricter pod contract enforced by the admission policy.
+Deploying to a different namespace requires updating the namespace label
+`sandbox-mcp.io/admission-policy=enforced`, the binding's `namespaceSelector`
+(which selects that label, not the namespace name), and the ClusterRole
+`resourceNames` entry that grants `get` on the server's namespace.
 
 ## Quick start
 
@@ -182,6 +197,7 @@ table). Secrets are never passed as flags; inline multi-token JSON is env-only
 | — (env only) | `SANDBOX_MCP_TOKENS` | unset | Inline JSON array of multi-token identities; mutually exclusive with all single-token settings and `SANDBOX_MCP_TOKENS_FILE` |
 | `--tokens-file` | `SANDBOX_MCP_TOKENS_FILE` | unset | Path to a multi-token JSON file; mutually exclusive with all single-token settings and `SANDBOX_MCP_TOKENS` |
 | `--default-rate-limit-per-min` | `SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN` | `0` | Default per-token limit in requests per minute (`0` disables); a token's `rate_limit_per_min` overrides it |
+| `--auth-failure-rate-limit-per-min` | `SANDBOX_MCP_AUTH_FAILURE_RATE_LIMIT_PER_MIN` | `60` | Failed-authentication throttle in failed `/mcp` requests per minute (`0` disables); separate process-local bucket, returns 429 RATE_LIMITED when exceeded |
 | `--sandbox-namespace` | `SANDBOX_MCP_SANDBOX_NAMESPACE` | `sandbox-workloads` | Namespace for sandbox Pods |
 | `--sandbox-image` | `SANDBOX_MCP_SANDBOX_IMAGE` | `ghcr.io/quangnguyenn98/sandbox-image:0.1.0` | Pin by digest in production |
 | `--sandbox-image-pull-policy` | `SANDBOX_MCP_SANDBOX_IMAGE_PULL_POLICY` | `IfNotPresent` | `Always`, `IfNotPresent`, or `Never` |
@@ -230,10 +246,18 @@ if configuration is missing, invalid, or ambiguous.
   with a multi-token setting fails closed, as does setting both env and file
   forms within either mode.
 - Authentication compares the presented token against every configured token
-  digest in constant time (no early exit on match); failure always returns the
-  same generic `401` with `WWW-Authenticate: Bearer realm="sandbox-mcp"` and an
-  empty body, and never consumes rate-limit tokens. Token ids (never values)
-  become the request identity used by audit logs and metrics.
+  digest in constant time (no early exit on match). `parse_bearer` trims
+  surrounding optional whitespace (OWS) around the presented credential; token
+  values themselves still cannot contain whitespace. Under the failed-auth
+  throttle threshold, failure returns the same generic `401` with
+  `WWW-Authenticate: Bearer realm="sandbox-mcp"` and an empty body, and never
+  consumes per-token rate-limit tokens. Beyond the threshold the server returns
+  `429` with the structured `RATE_LIMITED` JSON body and `Retry-After >= 1`
+  instead of `401`, suppresses the per-request `auth_failed` warning, still
+  increments `sandbox_mcp_auth_requests_total{token_id="unknown",outcome="failure"}`,
+  and also increments `sandbox_mcp_rate_limited_total{token_id="unknown"}`.
+  Token ids (never values) become the request identity used by audit logs and
+  metrics.
 
 ### Rate limiting
 
@@ -241,13 +265,18 @@ Each token identity has an in-memory token bucket: capacity is the effective
 per-minute limit (the burst), refilled continuously at `limit / 60` tokens per
 second. The effective limit is the token's `rate_limit_per_min` when present,
 otherwise `SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN` (default `0` = disabled);
-`0` disables limiting for that identity. State is per replica and resets on
-process restart; with the single-replica design, limits apply to the running
-server instance only.
+`0` disables limiting for that identity. State is per-process in memory and
+resets on process restart; with the single-replica design, limits apply to the
+running server instance only.
 
-- Limiting runs after successful auth on authenticated `/mcp` requests only.
-  `/healthz`, `/readyz`, and `/metrics` are exempt; unauthenticated 401s do not
-  consume bucket tokens.
+- Limiting counts every HTTP request to `/mcp` (authenticated `initialize`,
+  notifications, SSE `GET`/`DELETE`, and every `tools/call`); `/healthz`,
+  `/readyz`, and `/metrics` are exempt. Per-token limiting runs after
+  successful auth; unauthenticated failures do not consume per-token buckets.
+- Failed authentication has a dedicated process-local bucket
+  (`SANDBOX_MCP_AUTH_FAILURE_RATE_LIMIT_PER_MIN`, default `60`, `0` disables)
+  not tied to any token identity. Valid tokens are authenticated before this
+  check and are unaffected by invalid-token floods.
 - When limited, the server returns HTTP `429`, an integer
   `Retry-After: <seconds>` header (`>= 1`), `Content-Type: application/json`,
   and body
@@ -289,14 +318,14 @@ JSON: `{"error":{"code":"...","message":"..."}}`.
 
 | Tool | Arguments | Behavior |
 |---|---|---|
-| `sandbox_create` | `label?` (string), `network?` (`"public"` \| `"none"`) | With default `max_sandboxes=1`, creates a sandbox if none is active or returns the active one (`created: false`): omitting `network` returns it unchanged, passing the same mode returns it, and a different explicit mode returns `NETWORK_MISMATCH`. With `max_sandboxes>1`, always creates a new sandbox (`created: true`, new `sandbox_id`) up to capacity with its own immutable `label`/`network` (`network` defaults to `public` per create); at capacity returns `SANDBOX_LIMIT` (no eviction or reuse). Returns `sandbox_id`, `created`, `label`, `network`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`. |
-| `sandbox_exec` | `sandbox_id?`, `command`, `cwd?`, `timeout?`, `env?`, `background?` | Runs `bash -lc <command>` in a fresh shell (filesystem persists). `cwd` defaults to the sandbox's remembered cwd (initially `/workspace`); relative paths resolve against it, absolute paths must stay under `/workspace`, and a successful exec with explicit `cwd` updates the remembered value. `env` adds per-call variables (max 64 vars / 32 KiB total; names match `[A-Za-z_][A-Za-z0-9_]*`; values cannot contain NUL; `HOME`, `TMPDIR`, and `PATH` are reserved and rejected with `INVALID_ARGUMENTS`). Output is capped at 256 KiB combined (stdout+stderr) with a truncation marker; when truncated, the full combined output is saved at `/workspace/.airlock/exec/<exec_id>.log` and returned as relative `log_path`. Default timeout 120 s, max 600 s; timed-out commands are killed. Returns `sandbox_id`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, `truncated`, `stdout_bytes`, `stderr_bytes`, and `log_path` only when truncated. With `background: true`, starts a detached `bash -lc <command>` job (same `cwd`/`env`; omitted `timeout` runs until the sandbox is destroyed) and returns `sandbox_id`, `background: true`, `job_id`, `pid`, `log_path` (`/workspace/.airlock/jobs/<job_id>.log`), `command_preview`, `started_at`, and `timeout_seconds`. |
+| `sandbox_create` | `label?` (string), `network?` (`"public"` \| `"none"`) | With default `max_sandboxes=1`, creates a sandbox if none is active or returns the active one (`created: false`): omitting `network` returns it unchanged, passing the same mode returns it, and a different explicit mode returns `NETWORK_MISMATCH`. With `max_sandboxes>1`, always creates a new sandbox (`created: true`, new `sandbox_id`) up to capacity with its own immutable `label`/`network` (`network` defaults to `public` per create); at capacity returns `SANDBOX_LIMIT` (no eviction or reuse). Returns `sandbox_id`, `created`, `label`, `network`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`; when `max_sandboxes > 1` it also includes an optional `hint` reminding the caller to pass `sandbox_id` on later calls (omitted when `max_sandboxes == 1`). |
+| `sandbox_exec` | `sandbox_id?`, `command`, `cwd?`, `timeout?`, `env?`, `background?` | Runs `bash -lc <command>` in a fresh shell (filesystem persists). `cwd` defaults to the sandbox's remembered cwd (initially `/workspace`); relative paths resolve against it, absolute paths must stay under `/workspace`, and a successful exec with explicit `cwd` updates the remembered value. `env` adds per-call variables (max 64 vars / 32 KiB total; names match `[A-Za-z_][A-Za-z0-9_]*`; values cannot contain NUL; `HOME`, `TMPDIR`, and `PATH` are reserved and rejected with `INVALID_ARGUMENTS`). Output is capped at 256 KiB combined (stdout+stderr) with a truncation marker; the full combined output is retained at `/workspace/.airlock/exec/<exec_id>.log` only when output exceeds the cap and is returned as relative `log_path`, while small outputs leave no log file. Retained logs are bounded to the newest 20 files and at most 32 MiB total, pruning oldest first and never pruning the current truncated log. Default timeout 120 s, max 600 s; timed-out commands are killed (TERM at deadline, KILL after ~5 s) and classified via the wrapper's timeout sidecar marker, so a command that legitimately exits 124 is not `timed_out` and exit 137 is not inferred as a timeout. Returns `sandbox_id`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, `truncated`, `stdout_bytes`, `stderr_bytes`, and `log_path` only when truncated. With `background: true`, starts a detached `bash -lc <command>` job (same `cwd`/`env`; omitted `timeout` runs until the sandbox is destroyed) and returns `sandbox_id`, `background: true`, `job_id`, `pid`, `log_path` (`/workspace/.airlock/jobs/<job_id>.log`), `command_preview`, `started_at`, and `timeout_seconds`. |
 | `sandbox_upload` | `sandbox_id?`, `path`, `content`, `encoding?` | Writes a file under `/workspace`. `path` is relative to `/workspace`; absolute paths, `.`/`..`, empty components, symlink escapes, and non-regular targets are rejected. `encoding` is `text` (default) or `base64`. Default max 2 MiB per file (configurable up to 10 MiB); parent directories are created safely. Returns `sandbox_id`, `path`, `size_bytes`, `encoding`. |
 | `sandbox_download` | `sandbox_id?`, `path`, `offset?`, `length?` | Reads a file under `/workspace` (same path limits and symlink rejection). `offset` defaults to 0; `length` is `1..=max_file_bytes` and defaults to reading up to `max_file_bytes` from `offset`. Slices up to the per-call cap are allowed even when the total file is larger; a full download with no `offset`/`length` keeps the `FILE_TOO_LARGE` total-file cap. Offset past the file returns `OUT_OF_RANGE`; offset equal to the file size returns an empty slice. Responses include `offset`, `length`, `total_bytes`, and `eof`. Text files return JSON: `sandbox_id`, `path`, `size_bytes`, `encoding: "text"`, `content`, `offset`, `length`, `total_bytes`, `eof`. Binary files return a metadata text block (`sandbox_id`, `path`, `size_bytes`, `encoding: "base64"`, `mime_type`, `resource_uri`, `offset`, `length`, `total_bytes`, `eof`) plus an MCP embedded resource blob (`type: "resource"`) carrying the returned slice so clients that materialize embedded resources can save it as an attachment without base64 entering the model context. The resource URI stays `sandbox://<sandbox_id>/<path>`. |
 | `sandbox_status` | `sandbox_id?` | Read-only. Reports `exists`, pod `phase`, `message`, `label`, `network`, `adopted` (true when re-adopted after a server restart), `created_at`, `idle_seconds`, `idle_ttl_seconds`, idle/max expiry timestamps, `limits`, and `last_exec` (bounded command preview, exit code, duration, timeout, truncation, outcome; null after re-adoption until the next exec). Omit `sandbox_id` when one sandbox is active; with multiple active sandboxes it returns `AMBIGUOUS_SANDBOX`. If the Pod disappeared, reports `exists: false` and clears that active entry. |
 | `sandbox_list` | none | Read-only snapshot of all active sandboxes sorted by `created_at` then `sandbox_id`; works with zero, one, or many and never extends idle TTL. Returns `count`, `max_sandboxes`, and `sandboxes` with `sandbox_id`, `label`, `network`, `adopted`, `created_at`, `idle_seconds`, `idle_ttl_seconds`, `idle_expires_at`, `max_lifetime_seconds`, `max_lifetime_expires_at`, `exists`, `phase`, `message`, and `last_exec` summary when present. |
 | `sandbox_extend` | `sandbox_id?`, `ttl_secs?` | Explicitly extends the idle TTL and counts as activity without changing the hard max lifetime or workspace. `ttl_secs` defaults to `idle_ttl_seconds` and must be `1..=idle_ttl_seconds` (zero or larger returns `INVALID_ARGUMENTS`); rejected with `SANDBOX_EXPIRED` at/after the max lifetime. Sets `idle_expires_at = min(now + ttl_secs, max_lifetime_expires_at)` and returns `sandbox_id`, `ttl_seconds`, `idle_expires_at`, and `max_lifetime_expires_at`. |
-| `sandbox_reset` | `sandbox_id?` | Destructive wipe-only reset: destroys the selected sandbox (explicit reset reason) and creates a fresh empty sandbox with the same `label` and `network`, returning a **new** `sandbox_id` and create-style output (`created: true`, including `network`). With multiple active sandboxes pass `sandbox_id` or it returns `AMBIGUOUS_SANDBOX`; other sandboxes are unaffected. `/workspace` is not restored or snapshotted (future work). Returns `NO_ACTIVE_SANDBOX` when no sandbox is active; destroy/create failures are structured errors. |
+| `sandbox_reset` | `sandbox_id?` | Destructive wipe-only reset: destroys the selected sandbox (explicit reset reason) and creates a fresh empty sandbox with the same `label` and `network`, returning a **new** `sandbox_id` and create-style output (`created: true`, including `network`, plus `hint` when `max_sandboxes > 1`). With multiple active sandboxes pass `sandbox_id` or it returns `AMBIGUOUS_SANDBOX`; other sandboxes are unaffected. `/workspace` is not restored or snapshotted (future work). Returns `NO_ACTIVE_SANDBOX` when no sandbox is active; destroy/create failures are structured errors. |
 | `sandbox_destroy` | `sandbox_id?` | Deletes the selected sandbox Pod and all processes, background jobs, and files immediately; other active sandboxes are unaffected. With multiple active sandboxes omitting `sandbox_id` returns `AMBIGUOUS_SANDBOX`. Idempotent: returns `existed: false, destroyed: false` when nothing matches. |
 | `sandbox_ls` | `sandbox_id?`, `path?`, `long?` | Lists a directory under `/workspace` (default workspace root). Paths are relative to `/workspace`; absolute paths, traversal, and symlink escapes are rejected. Returns up to 1000 entries with `name` and `type` (`file`, `dir`, `symlink`, `other`) plus `truncated`; `long: true` adds `size`, `mode`, and `mtime`. Recorded jobs live under `.airlock/jobs/` and exec truncation logs under `.airlock/exec/`. |
 | `sandbox_jobs` | `sandbox_id?` | Lists persisted background jobs with `job_id`, `pid`, `status` (`running` or `exited`), `exit_code` when finished, `log_path`, bounded `command_preview`, `started_at`, and `timeout_seconds`. Polling counts as sandbox activity. |
@@ -314,7 +343,10 @@ Execution details:
 - Background jobs start detached via `bash -lc`, record metadata under
   `/workspace/.airlock/jobs/`, write output under the logged path, and are
   capped at `SANDBOX_MCP_MAX_JOBS` concurrent running jobs per sandbox
-  (default 8; exceeding returns `JOB_LIMIT`). Starting/output of background jobs
+  (default 8; exceeding returns `JOB_LIMIT`). Background job logs are not
+  separately size-bounded (they are bounded only by `max_jobs`, optional
+  timeout, and sandbox lifetime/destroy; see `docs/threat-model.md` residual
+  risks). Starting/output of background jobs
   does not extend idle TTL; polling `sandbox_jobs` and `sandbox_kill` do count
   as activity. Jobs die with the sandbox.
 - Upload/download/list run a small Python helper inside the sandbox that walks
@@ -340,6 +372,20 @@ Execution details:
   with short backoff and then fail startup closed (non-zero exit). Adopted pods
   missing or carrying an invalid `sandbox-mcp.io/network` label default to
   `public`.
+- Exec log retention is bounded: only truncated outputs retain
+  `.airlock/exec/<exec_id>.log`, and the wrapper prunes to at most the newest
+  20 `.airlock/exec/*.log` files and at most 32 MiB total, deleting oldest
+  first and never deleting the current truncated log; pruning failures do not
+  affect the command exit status or output. Small outputs leave no log file.
+`sandbox_exec` timeout classification is deterministic: the wrapper watchdog
+writes a sidecar marker only when it actually enforces the deadline (TERM at
+deadline, then KILL after about 5 s), the server consults it only for ambiguous
+exit 124 (no extra API roundtrip in the common case), a command that
+legitimately exits 124 reports `timed_out: false`, exit 137 is never inferred
+from duration, and host-side timeout reports `timed_out: true` with
+`exit_code: null`. Exec output is drained from the attach streams with a
+bounded grace period (up to 5 s) before dropping the attached process so
+commands that print a lot and exit immediately do not lose queued frames.
 - `sandbox_destroy` and `sandbox_reset` do not wait for long-running exec calls
   or background jobs; the Pod is deleted and exec streams are cancelled,
   killing all jobs and processes with it. Graceful shutdown does **not** delete
@@ -350,7 +396,8 @@ Execution details:
 Limits at a glance: up to `max_sandboxes` active sandboxes (default 1, max 16);
 2 CPU / 2 GiB RAM per sandbox; 4 GiB `/workspace`,
 1 GiB `/tmp`, ~6 GiB ephemeral-storage; exec 120 s default / 600 s max; output
-256 KiB returned (full log inside sandbox when truncated); files 2 MiB default
+256 KiB returned (full log inside sandbox only when truncated, bounded to
+newest 20 logs / 32 MiB); files 2 MiB default
 (configurable up to 10 MiB) per call; up to 8 concurrent background jobs per
 sandbox; idle TTL 30 min (extendable per call up to the configured idle TTL);
 max lifetime 4 h; network mode `public` (default) or `none`.
@@ -358,6 +405,7 @@ max lifetime 4 h; network mode `public` (default) or `none`.
 ## Observability
 
 Structured JSON logs go to stdout. Events include `sandbox_created`,
+`admission_policy_verified`,
 `sandbox_existing`, `sandbox_destroyed`, `sandbox_destroy_failed`,
 `sandbox_exec`, `sandbox_exec_error`, `sandbox_upload`, `sandbox_download`,
 `sandbox_expired`, `sandbox_extend`, `sandbox_orphans_cleaned`,
@@ -369,6 +417,9 @@ Structured JSON logs go to stdout. Events include `sandbox_created`,
 rate-limit, and authenticated HTTP request audit events include `token_id`
 (`default` for legacy single-token mode, configured id in multi-token mode;
 `auth_failed` has no token id and the failure metric uses `token_id="unknown"`).
+Per-request `auth_failed` warnings are suppressed once the failed-auth throttle
+is exceeded (throttled failures still increment the failure and rate-limited
+metrics).
 The HTTP/auth layer logs `token_id` for every authenticated `/mcp` request;
 tool-call events emitted inside the manager/backend layer do not currently
 carry `token_id` and can be correlated by request time/path, so keep the
@@ -397,7 +448,7 @@ Prometheus metrics (on the metrics listener):
 | `sandbox_mcp_file_transfer_total` | counter | `direction`, `outcome` |
 | `sandbox_mcp_file_transfer_bytes_total` | counter | `direction` |
 | `sandbox_mcp_auth_requests_total` | counter | `token_id`, `outcome` (`success`, `failure`); failures use `token_id="unknown"` |
-| `sandbox_mcp_rate_limited_total` | counter | `token_id` |
+| `sandbox_mcp_rate_limited_total` | counter | `token_id` (includes `unknown` for failed authentications throttled by the failed-auth bucket) |
 | `sandbox_mcp_build_info` | gauge | — |
 
 ## Security caveats
@@ -412,7 +463,13 @@ multi-tenant sandbox service.
   or if pod hardening fields are weakened (host ports, env/secret references,
   image pull secrets, placement overrides, non-default DNS); do not weaken it
   or deploy the server with RBAC that allows creating Pods outside the sandbox
-  namespace.
+  namespace. The policy enforces a defined subset of Pod fields and does not
+  explicitly constrain every field (for example `hostUsers`,
+  `shareProcessNamespace`, `hostAliases`, affinity/schedulingGates, or
+  volumeMount paths); gVisor plus baseline/restricted PSA are defense in depth,
+  while the server constructs only the intended pod shape. The server fails
+  closed at startup unless the sandbox namespace carries
+  `sandbox-mcp.io/admission-policy=enforced`.
 - Sandboxes use network mode `public` by default: public internet egress is
   intentional (for package installs and downloads). Keep the private/metadata
   CIDR exclusions in the public NetworkPolicy, verify your CNI enforces
@@ -426,9 +483,15 @@ multi-tenant sandbox service.
   so rotate tokens by updating the Secret/env/config and restarting the
   Deployment. Anyone with a valid token can run commands in the sandbox, so
   restrict client pods with the NetworkPolicy label and keep tokens in
-  Secrets. Rate limiting is in-memory per replica and resets on restart; it is
-  a per-token fairness/backpressure control, not a substitute for NetworkPolicy
-  or cluster-level DoS protection.
+  Secrets. Rate limiting is in-memory per process and resets on restart; every
+  HTTP request to `/mcp` counts, and the failed-auth throttle is a dedicated
+  bucket that is not a substitute for NetworkPolicy or cluster-level DoS
+  protection.
+- Background job logs under `/workspace/.airlock/jobs/` are not size-bounded;
+  they are limited only by `max_jobs`, optional job timeouts, and sandbox
+  lifetime/destroy (and the sandbox `/workspace` emptyDir sizeLimit). A noisy
+  job can consume workspace space until the sandbox is destroyed; do not treat
+  job logs as a durable or bounded log store.
 - The server is a single-replica design with in-memory sandbox state. Do not
   scale it to multiple replicas. On restart, up to `max_sandboxes` newest
   surviving managed pods are re-adopted and older excess pods are deleted;
@@ -484,6 +547,9 @@ test`; review and run them manually against a test cluster:
   `SANDBOX_MCP_MAX_SANDBOXES>=2` and verifies multiple sandbox ids,
   `sandbox_list`, `AMBIGUOUS_SANDBOX` for omitted ids, explicit-id exec, partial
   destroy, and `SANDBOX_LIMIT` at capacity.
+- `tests/smoke/exec-robustness.sh` verifies immediate large-output drain,
+  truncation log retention (small exec leaves no log file), natural exit 124
+  and exit 137 classification, and wrapper-enforced timeout classification.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 

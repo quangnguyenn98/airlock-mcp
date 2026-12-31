@@ -19,7 +19,7 @@ use rmcp::transport::streamable_http_server::{
 use serde_json::json;
 use tracing::error;
 
-use crate::auth::{self, AuthState, BearerToken, TokenSet};
+use crate::auth::{self, AuthState, TokenSet};
 use crate::manager::SandboxManager;
 use crate::mcp::McpHandler;
 use crate::metrics::Metrics;
@@ -51,31 +51,11 @@ pub fn build_mcp_service(
     )
 }
 
-/// Build the main application router: `/mcp` (bearer-protected with per-token
-/// rate limiting), `/healthz`, and `/readyz`.
-pub fn build_router(
-    manager: Arc<SandboxManager>,
-    token: BearerToken,
-    ready: Arc<AtomicBool>,
-    allowed_hosts: Vec<String>,
-    max_request_bytes: usize,
-) -> Router {
-    let tokens = TokenSet::single(token);
-    let limits = tokens.effective_limits(0);
-    let metrics = Arc::new(Metrics::new().expect("initialize embedded auth metrics"));
-    build_router_with_auth(
-        manager,
-        Arc::new(tokens),
-        Arc::new(RateLimiter::new(&limits)),
-        metrics,
-        ready,
-        allowed_hosts,
-        max_request_bytes,
-    )
-}
-
 /// Build the main application router with explicit token identities, rate
-/// limiter, and shared metrics registry.
+/// limiter, and shared metrics registry. This is the only router constructor:
+/// callers must construct [`RateLimiter`] from `tokens.effective_limits(...)`
+/// (and the configured failed-auth limit), so a default rate limit cannot be
+/// silently disabled.
 pub fn build_router_with_auth(
     manager: Arc<SandboxManager>,
     tokens: Arc<TokenSet>,
@@ -277,6 +257,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::*;
+    use crate::auth::BearerToken;
     use crate::backend::ResourceLimits;
     use crate::backend::fake::FakeBackend;
     use crate::manager::{ManagerConfig, SandboxManager};
@@ -299,11 +280,21 @@ pub(crate) mod tests_support {
             limits: ResourceLimits::default(),
         };
         let metrics = Arc::new(Metrics::new().unwrap());
-        let manager = SandboxManager::new(backend, config, metrics);
-        let token = BearerToken::new(TEST_TOKEN).unwrap();
-        let app = build_router(
+        let manager = SandboxManager::new(backend, config, Arc::clone(&metrics));
+        let tokens = Arc::new(TokenSet::single(BearerToken::new(TEST_TOKEN).unwrap()));
+        // Explicitly pass the test's default per-token limit (0) rather than
+        // relying on a constructor that could silently disable a configured
+        // limit. The failed-auth throttle uses the production default (60).
+        let limits = tokens.effective_limits(0);
+        let rate_limiter = Arc::new(RateLimiter::with_auth_failure_limit(
+            &limits,
+            crate::auth::DEFAULT_AUTH_FAILURE_RATE_LIMIT_PER_MIN,
+        ));
+        let app = build_router_with_auth(
             Arc::clone(&manager),
-            token,
+            tokens,
+            rate_limiter,
+            metrics,
             Arc::new(AtomicBool::new(true)),
             vec!["localhost".into(), "127.0.0.1".into()],
             8 * 1024 * 1024,

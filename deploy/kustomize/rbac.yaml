@@ -41,3 +41,34 @@ subjects:
   - kind: ServiceAccount
     name: sandbox-mcp
     namespace: sandbox-mcp
+---
+# Namespaces are cluster-scoped, so a namespaced Role cannot grant this. The
+# server reads its own sandbox namespace to verify the fail-closed
+# sandbox-mcp.io/admission-policy=enforced label at startup. resourceNames
+# limits `get` to the single configured sandbox namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-mcp-namespace-reader
+  labels:
+    app.kubernetes.io/name: sandbox-mcp
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["sandbox-workloads"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sandbox-mcp-namespace-reader
+  labels:
+    app.kubernetes.io/name: sandbox-mcp
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sandbox-mcp-namespace-reader
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-mcp
+    namespace: sandbox-mcp

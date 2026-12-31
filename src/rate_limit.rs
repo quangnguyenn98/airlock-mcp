@@ -17,25 +17,36 @@ pub enum RateLimitDecision {
     Limited { retry_after_secs: u64 },
 }
 
-/// Per-identity token buckets. `limits[index] == 0` disables limiting for that
+/// Per-identity token buckets plus one optional process-local bucket for
+/// unauthenticated failures. `limits[index] == 0` disables limiting for that
 /// identity and consumes no memory for a bucket.
 pub struct RateLimiter {
     buckets: Vec<Option<Mutex<TokenBucket>>>,
+    auth_failures: Option<Mutex<TokenBucket>>,
 }
 
 impl std::fmt::Debug for RateLimiter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RateLimiter")
             .field("buckets", &self.buckets.len())
+            .field("auth_failures_enabled", &self.auth_failures.is_some())
             .finish()
     }
 }
 
 impl RateLimiter {
     /// Build a limiter from effective per-minute limits, one entry per token
-    /// identity (in token-set order). A limit of `0` disables limiting.
+    /// identity (in token-set order). A limit of `0` disables limiting. The
+    /// failed-auth throttle uses [`crate::auth::DEFAULT_AUTH_FAILURE_RATE_LIMIT_PER_MIN`].
     #[must_use]
     pub fn new(limits: &[u32]) -> Self {
+        Self::with_auth_failure_limit(limits, crate::auth::DEFAULT_AUTH_FAILURE_RATE_LIMIT_PER_MIN)
+    }
+
+    /// Build a limiter with an explicit failed-auth throttle. `0` disables the
+    /// failed-auth throttle.
+    #[must_use]
+    pub fn with_auth_failure_limit(limits: &[u32], auth_failure_limit_per_min: u32) -> Self {
         let now = Instant::now();
         let buckets = limits
             .iter()
@@ -47,7 +58,18 @@ impl RateLimiter {
                 }
             })
             .collect();
-        Self { buckets }
+        let auth_failures = if auth_failure_limit_per_min == 0 {
+            None
+        } else {
+            Some(Mutex::new(TokenBucket::new(
+                auth_failure_limit_per_min,
+                now,
+            )))
+        };
+        Self {
+            buckets,
+            auth_failures,
+        }
     }
 
     /// Check and, if allowed, consume one token for `index`.
@@ -58,6 +80,24 @@ impl RateLimiter {
 
     fn check_at(&self, index: usize, now: Instant) -> RateLimitDecision {
         let Some(Some(bucket)) = self.buckets.get(index) else {
+            return RateLimitDecision::Allowed;
+        };
+        let mut bucket = bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bucket.try_acquire(now)
+    }
+
+    /// Check and, if allowed, consume one token from the dedicated
+    /// unauthenticated-failure bucket. This bucket is independent of every
+    /// token identity bucket.
+    #[must_use]
+    pub fn check_auth_failure(&self) -> RateLimitDecision {
+        self.check_auth_failure_at(Instant::now())
+    }
+
+    fn check_auth_failure_at(&self, now: Instant) -> RateLimitDecision {
+        let Some(bucket) = &self.auth_failures else {
             return RateLimitDecision::Allowed;
         };
         let mut bucket = bucket
@@ -240,6 +280,34 @@ mod tests {
             limiter.check_at(0, later),
             RateLimitDecision::Limited { .. }
         ));
+    }
+
+    #[test]
+    fn auth_failure_bucket_is_independent_and_can_be_disabled() {
+        let base = Instant::now();
+        let limiter = RateLimiter::with_auth_failure_limit(&[1], 2);
+        for _ in 0..2 {
+            assert_eq!(
+                limiter.check_auth_failure_at(base),
+                RateLimitDecision::Allowed
+            );
+        }
+        assert_eq!(
+            limiter.check_auth_failure_at(base),
+            RateLimitDecision::Limited {
+                retry_after_secs: 30
+            }
+        );
+        // Token bucket is unaffected by the exhausted failure bucket.
+        assert_eq!(limiter.check_at(0, base), RateLimitDecision::Allowed);
+
+        let disabled = RateLimiter::with_auth_failure_limit(&[0], 0);
+        for _ in 0..100 {
+            assert_eq!(
+                disabled.check_auth_failure_at(base),
+                RateLimitDecision::Allowed
+            );
+        }
     }
 
     #[test]

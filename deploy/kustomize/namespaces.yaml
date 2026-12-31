@@ -17,6 +17,9 @@ kind: Namespace
 metadata:
   name: sandbox-workloads
   labels:
+    # Opts this namespace into the fail-closed ValidatingAdmissionPolicy
+    # binding and the server's startup admission-policy guard.
+    sandbox-mcp.io/admission-policy: "enforced"
     # Baseline (not restricted): sandboxes intentionally run as root *inside*
     # gVisor with a writable ephemeral rootfs so apt-get/pip/npm work. Restricted
     # PSA would forbid that. The ValidatingAdmissionPolicy in this directory

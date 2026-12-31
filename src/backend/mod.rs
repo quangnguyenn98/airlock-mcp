@@ -33,6 +33,15 @@ pub const LABEL_SANDBOX_ID: &str = "sandbox-mcp.io/sandbox-id";
 pub const ANNOTATION_USER_LABEL: &str = "sandbox-mcp.io/user-label";
 /// Label key carrying the sandbox network mode (`public` or `none`).
 pub const LABEL_NETWORK: &str = "sandbox-mcp.io/network";
+/// Namespace label that opts a namespace into the fail-closed admission policy
+/// and the server's startup admission-policy guard.
+pub const LABEL_ADMISSION_POLICY: &str = "sandbox-mcp.io/admission-policy";
+/// Required value for [`LABEL_ADMISSION_POLICY`].
+pub const ADMISSION_POLICY_ENFORCED: &str = "enforced";
+/// Maximum number of retained truncated exec logs (`/workspace/.airlock/exec/*.log`).
+pub const MAX_EXEC_LOG_FILES: usize = 20;
+/// Maximum total bytes of retained truncated exec logs (32 MiB).
+pub const MAX_EXEC_LOG_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Per-sandbox network mode. `Public` allows DNS and public internet egress
 /// (private/metadata ranges stay excluded); `None` blocks all egress,
@@ -174,9 +183,11 @@ pub struct ExecRequest {
     /// Additional environment variables for this command only (validated by
     /// the manager; reserved names are rejected before reaching the backend).
     pub env: BTreeMap<String, String>,
-    /// Optional workspace-relative path where the backend should persist the
-    /// complete combined stdout+stderr stream. The manager only returns this
-    /// path to the caller when the bounded output was truncated.
+    /// Optional workspace-relative path where the backend should retain the
+    /// complete combined stdout+stderr stream only when the output exceeds the
+    /// capture limit. Backends delete the log when output fits within the
+    /// limit and apply bounded retention to retained logs. The manager only
+    /// returns this path to the caller when the bounded output was truncated.
     pub full_log_path: Option<String>,
 }
 

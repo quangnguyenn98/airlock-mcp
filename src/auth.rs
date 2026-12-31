@@ -13,6 +13,7 @@
 //! `SANDBOX_MCP_TOKENS_FILE`) is mutually exclusive with it.
 
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,6 +45,8 @@ pub const MAX_TOKENS: usize = 64;
 pub const MAX_TOKENS_CONFIG_BYTES: usize = 512 * 1024;
 /// Maximum accepted per-token or default rate limit (requests per minute).
 pub const MAX_RATE_LIMIT_PER_MIN: u32 = 1_000_000;
+/// Default failed-authentication throttle (requests per minute, 0 disables).
+pub const DEFAULT_AUTH_FAILURE_RATE_LIMIT_PER_MIN: u32 = 60;
 /// Implicit identity id for the legacy single-token configuration.
 pub const DEFAULT_TOKEN_ID: &str = "default";
 /// Metric label used for authentication failures (no configured token id).
@@ -215,7 +218,7 @@ impl TokenSet {
 
     /// Read, parse, and validate a multi-token JSON file of bounded size.
     pub fn parse_file(path: &Path) -> Result<Self, TokenError> {
-        let raw = read_bounded_file(path, MAX_TOKENS_CONFIG_BYTES)?;
+        let raw = read_bounded_file(path, MAX_TOKENS_CONFIG_BYTES, || TokenError::ConfigTooLarge)?;
         Self::parse_json(&raw)
     }
 
@@ -363,25 +366,59 @@ pub fn load_token(token_env: &str, token_file: Option<&Path>) -> Result<BearerTo
 /// Secret mounts are symlinks, so symlinks are followed; the resolved target
 /// must be a regular file of bounded size.
 pub fn read_token_file(path: &Path) -> Result<String, TokenError> {
-    let raw = read_bounded_file(path, MAX_TOKEN_LEN + 2)?;
+    let raw = read_bounded_file(path, MAX_TOKEN_LEN + 2, || TokenError::Length)?;
     Ok(trim_single_newline(&raw).to_owned())
 }
 
-fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<String, TokenError> {
-    let metadata = std::fs::metadata(path)
+/// Open a file without following a FIFO open that could block forever, then
+/// check the opened handle's metadata (not a pre-open `stat`, avoiding a
+/// TOCTOU race), and read at most `max_bytes + 1` bytes through `Read::take`
+/// so an oversized file can never cause unbounded allocation.
+///
+/// Symlinks are followed (mounted Secret files are symlinks to regular files).
+/// The opened handle is checked with `O_NONBLOCK` on Unix so a FIFO or device
+/// opens immediately and is then rejected as a non-regular file.
+fn open_bounded(path: &Path) -> Result<std::fs::File, TokenError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options
+        .open(path)
+        .map_err(|e| TokenError::ReadFile(format!("{}: {e}", path.display())))
+}
+
+fn read_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+    too_large: fn() -> TokenError,
+) -> Result<String, TokenError> {
+    let file = open_bounded(path)?;
+    let metadata = file
+        .metadata()
         .map_err(|e| TokenError::ReadFile(format!("{}: {e}", path.display())))?;
     if !metadata.is_file() {
         return Err(TokenError::NotRegularFile);
     }
-    if metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
-        return Err(if max_bytes == MAX_TOKEN_LEN + 2 {
-            TokenError::Length
-        } else {
-            TokenError::ConfigTooLarge
-        });
+    let take = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(take)
+        .read_to_end(&mut bytes)
+        .map_err(|e| TokenError::ReadFile(format!("{}: {e}", path.display())))?;
+    if bytes.len() > max_bytes {
+        return Err(too_large());
     }
-    std::fs::read_to_string(path)
-        .map_err(|e| TokenError::ReadFile(format!("{}: {e}", path.display())))
+    String::from_utf8(bytes).map_err(|_| {
+        TokenError::ReadFile(format!(
+            "{}: stream did not contain valid UTF-8",
+            path.display()
+        ))
+    })
 }
 
 fn trim_single_newline(raw: &str) -> &str {
@@ -424,10 +461,26 @@ pub async fn require_bearer(
     let authenticated = presented.and_then(|value| state.tokens.authenticate(value));
 
     let Some((index, identity)) = authenticated else {
-        warn!(event = "auth_failed", path = %path, "rejected unauthenticated MCP request");
+        // Unauthenticated failures are throttled by a dedicated process-local
+        // bucket that is not tied to any token identity. Authenticate first so
+        // valid tokens are never affected by an invalid-token flood, then rate
+        // limit the failure. Over-limit failures return the same structured 429
+        // as authenticated rate limits and skip the per-request `auth_failed`
+        // warning so bad-token floods cannot flood the logs. The failure metric
+        // is incremented deterministically for every failed authentication and
+        // throttled failures also increment `rate_limited_total` with
+        // `token_id="unknown"`.
         state
             .metrics
             .record_auth_request(UNKNOWN_TOKEN_ID, "failure");
+        if let RateLimitDecision::Limited { retry_after_secs } =
+            state.rate_limiter.check_auth_failure()
+        {
+            let retry_after_secs = retry_after_secs.max(1);
+            state.metrics.record_rate_limited(UNKNOWN_TOKEN_ID);
+            return rate_limited_response(retry_after_secs);
+        }
+        warn!(event = "auth_failed", path = %path, "rejected unauthenticated MCP request");
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer realm=\"sandbox-mcp\"")],
@@ -495,6 +548,9 @@ fn rate_limited_response(retry_after_secs: u64) -> Response {
     response
 }
 
+/// Parse `Authorization: Bearer <token>`. The token is trimmed of surrounding
+/// optional whitespace (OWS) accepted around HTTP auth credentials; this is
+/// intentional and covered by the HTTP compatibility tests.
 fn parse_bearer(header_value: &str) -> Option<&str> {
     let (scheme, token) = header_value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -546,6 +602,8 @@ mod tests {
         assert_eq!(parse_bearer("Basic abc"), None);
         assert_eq!(parse_bearer("Bearer "), None);
         assert_eq!(parse_bearer("abc"), None);
+        // Surrounding optional whitespace is trimmed.
+        assert_eq!(parse_bearer("Bearer  abc  "), Some("abc"));
     }
 
     #[test]
@@ -578,6 +636,87 @@ mod tests {
             read_token_file(&dir).unwrap_err(),
             TokenError::NotRegularFile
         );
+    }
+
+    #[test]
+    fn bounded_file_read_accepts_exact_max_and_rejects_larger() {
+        let dir =
+            std::env::temp_dir().join(format!("sandbox-mcp-bounded-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data");
+        std::fs::write(&file, "0123456789").unwrap();
+
+        assert_eq!(
+            read_bounded_file(&file, 10, || TokenError::Length).unwrap(),
+            "0123456789"
+        );
+        assert_eq!(
+            read_bounded_file(&file, 9, || TokenError::Length).unwrap_err(),
+            TokenError::Length
+        );
+        assert_eq!(
+            read_bounded_file(&file, 9, || TokenError::ConfigTooLarge).unwrap_err(),
+            TokenError::ConfigTooLarge
+        );
+        let oversized = dir.join("oversized");
+        std::fs::write(&oversized, "x".repeat(1024)).unwrap();
+        assert_eq!(
+            read_bounded_file(&oversized, 10, || TokenError::ConfigTooLarge).unwrap_err(),
+            TokenError::ConfigTooLarge
+        );
+        assert_eq!(
+            read_bounded_file(&dir, 10, || TokenError::Length).unwrap_err(),
+            TokenError::NotRegularFile
+        );
+        assert!(matches!(
+            read_bounded_file(&dir.join("missing"), 10, || TokenError::Length),
+            Err(TokenError::ReadFile(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                read_bounded_file(&link, 10, || TokenError::Length).unwrap(),
+                "0123456789"
+            );
+
+            let fifo = dir.join("fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                read_bounded_file(&fifo, 10, || TokenError::Length).unwrap_err(),
+                TokenError::NotRegularFile
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn token_file_enforces_max_plus_newline_bound() {
+        let dir =
+            std::env::temp_dir().join(format!("sandbox-mcp-tokenlen-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("token");
+        // Token plus one trailing newline fits MAX_TOKEN_LEN + 2; the token
+        // itself is still validated by BearerToken::new.
+        std::fs::write(&file, format!("{}\n", "a".repeat(MAX_TOKEN_LEN))).unwrap();
+        assert_eq!(read_token_file(&file).unwrap(), "a".repeat(MAX_TOKEN_LEN));
+        // Exactly the reader's max size is accepted; one more byte is rejected.
+        std::fs::write(&file, "a".repeat(MAX_TOKEN_LEN + 2)).unwrap();
+        assert_eq!(read_token_file(&file).unwrap().len(), MAX_TOKEN_LEN + 2);
+        assert_eq!(
+            BearerToken::new(&read_token_file(&file).unwrap()).unwrap_err(),
+            TokenError::Length
+        );
+        std::fs::write(&file, "a".repeat(MAX_TOKEN_LEN + 3)).unwrap();
+        assert_eq!(read_token_file(&file).unwrap_err(), TokenError::Length);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
