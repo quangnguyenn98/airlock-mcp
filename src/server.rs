@@ -19,10 +19,11 @@ use rmcp::transport::streamable_http_server::{
 use serde_json::json;
 use tracing::error;
 
-use crate::auth::{self, BearerToken};
+use crate::auth::{self, AuthState, BearerToken, TokenSet};
 use crate::manager::SandboxManager;
 use crate::mcp::McpHandler;
 use crate::metrics::Metrics;
+use crate::rate_limit::RateLimiter;
 
 /// Type alias for the `rmcp` `Streamable HTTP` service used by the router.
 pub type McpService = StreamableHttpService<McpHandler, LocalSessionManager>;
@@ -50,8 +51,8 @@ pub fn build_mcp_service(
     )
 }
 
-/// Build the main application router: `/mcp` (bearer-protected), `/healthz`,
-/// and `/readyz`.
+/// Build the main application router: `/mcp` (bearer-protected with per-token
+/// rate limiting), `/healthz`, and `/readyz`.
 pub fn build_router(
     manager: Arc<SandboxManager>,
     token: BearerToken,
@@ -59,12 +60,45 @@ pub fn build_router(
     allowed_hosts: Vec<String>,
     max_request_bytes: usize,
 ) -> Router {
+    let tokens = TokenSet::single(token);
+    let limits = tokens.effective_limits(0);
+    let metrics = Arc::new(Metrics::new().expect("initialize embedded auth metrics"));
+    build_router_with_auth(
+        manager,
+        Arc::new(tokens),
+        Arc::new(RateLimiter::new(&limits)),
+        metrics,
+        ready,
+        allowed_hosts,
+        max_request_bytes,
+    )
+}
+
+/// Build the main application router with explicit token identities, rate
+/// limiter, and shared metrics registry.
+pub fn build_router_with_auth(
+    manager: Arc<SandboxManager>,
+    tokens: Arc<TokenSet>,
+    rate_limiter: Arc<RateLimiter>,
+    metrics: Arc<Metrics>,
+    ready: Arc<AtomicBool>,
+    allowed_hosts: Vec<String>,
+    max_request_bytes: usize,
+) -> Router {
     let service = build_mcp_service(manager, allowed_hosts, max_request_bytes);
 
+    let auth_state = AuthState {
+        tokens,
+        rate_limiter,
+        metrics,
+    };
     let mcp = Router::new()
         .route("/mcp", any(mcp_handler))
         .with_state(service)
-        .layer(middleware::from_fn_with_state(token, auth::require_bearer));
+        .layer(middleware::from_fn_with_state(
+            auth_state,
+            auth::require_bearer,
+        ));
 
     let health = Router::new()
         .route("/healthz", get(healthz))

@@ -18,7 +18,9 @@ idle TTL, and surviving sandboxes are re-adopted after a server restart.
 `sandbox_exec` supports per-call environment variables, remembered working
 directories, detached background jobs, and full-output logs on truncation;
 `sandbox_download` supports byte-range slicing; `sandbox_ls` lists workspace
-directories. Sandbox Pods
+directories. v0.7.0 adds optional multi-token identities with per-token
+rate limiting while keeping the legacy single-token configuration unchanged.
+Sandbox Pods
 never mount the caller's workspace or credentials; files move only through
 explicit bounded upload/download tools.
 
@@ -28,7 +30,7 @@ by any agent framework; any MCP Streamable HTTP client with bearer auth works.
 
 ## Status
 
-Early development (`v0.6.0`). APIs, manifests, and limits may still change.
+Early development (`v0.7.0`). APIs, manifests, and limits may still change.
 
 ## Design at a glance
 
@@ -61,7 +63,16 @@ Early development (`v0.6.0`). APIs, manifests, and limits may still change.
   host ports, env/secret references, image pull secrets, placement overrides,
   non-default DNS, and missing/invalid `sandbox-mcp.io/network` labels. Plain
   `runc` is never accepted as a fallback.
-- **Observability**: structured JSON audit logs and Prometheus metrics.
+- **Auth identities and rate limiting**: the legacy single bearer token is an
+  implicit identity with id `default`; optional JSON multi-token config
+  assigns per-client ids and per-token per-minute limits (global default
+  disabled). Token comparisons are constant-time across all candidates, 401s
+  stay generic, and 429s return `Retry-After` plus structured JSON. See
+  [Authentication and tokens](#authentication-and-tokens) and
+  [Rate limiting](#rate-limiting).
+- **Observability**: structured JSON audit logs and Prometheus metrics,
+  including auth outcomes and rate-limit counters labelled by `token_id`
+  (never token values).
 - **Rust stack**: `tokio`, `axum`, official `rmcp` MCP SDK, `kube`
   (`Api::exec`/`AttachParams`), `k8s-openapi`, `rustls` only.
 
@@ -85,7 +96,10 @@ sandbox Pod (namespace: sandbox-workloads)
     `none` = no egress at all including DNS
 ```
 
-Requests to `/mcp` require a bearer token (constant-time comparison). The
+Requests to `/mcp` require a bearer token (constant-time comparison across
+every configured token identity; the legacy single token is id `default`).
+Authenticated `/mcp` requests may also be rate-limited per token when
+configured. The
 control namespace is labeled Pod Security `restricted`; the sandbox namespace
 is `baseline` because sandboxes intentionally run as root *inside* gVisor,
 with the stricter pod contract enforced by the admission policy.
@@ -155,15 +169,19 @@ A generic ZeroClaw example with placeholders is in
 ## Configuration reference
 
 All flags have `SANDBOX_MCP_*` environment variable equivalents (shown in the
-table). Secrets are never passed as flags.
+table). Secrets are never passed as flags; inline multi-token JSON is env-only
+(`SANDBOX_MCP_TOKENS`), while a token file path may also use `--tokens-file`.
 
 | Flag | Env var | Default | Notes |
 |---|---|---|---|
 | `--listen` | `SANDBOX_MCP_LISTEN` | `0.0.0.0:8080` | MCP + `/healthz` + `/readyz` |
 | `--metrics-listen` | `SANDBOX_MCP_METRICS_LISTEN` | `0.0.0.0:9090` | Prometheus `/metrics` listener |
 | `--backend` | `SANDBOX_MCP_BACKEND` | `kubernetes` | `kubernetes` or `fake` (no isolation) |
-| `--token-env` | `SANDBOX_MCP_TOKEN_ENV` | `SANDBOX_MCP_TOKEN` | Name of env var holding the bearer token |
-| `--token-file` | `SANDBOX_MCP_TOKEN_FILE` | unset | File holding the token; mutually exclusive with the env var |
+| `--token-env` | `SANDBOX_MCP_TOKEN_ENV` | `SANDBOX_MCP_TOKEN` | Name of env var holding the legacy single bearer token (implicit id `default`) |
+| `--token-file` | `SANDBOX_MCP_TOKEN_FILE` | unset | File holding the legacy single token; mutually exclusive with the env var |
+| — (env only) | `SANDBOX_MCP_TOKENS` | unset | Inline JSON array of multi-token identities; mutually exclusive with all single-token settings and `SANDBOX_MCP_TOKENS_FILE` |
+| `--tokens-file` | `SANDBOX_MCP_TOKENS_FILE` | unset | Path to a multi-token JSON file; mutually exclusive with all single-token settings and `SANDBOX_MCP_TOKENS` |
+| `--default-rate-limit-per-min` | `SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN` | `0` | Default per-token limit in requests per minute (`0` disables); a token's `rate_limit_per_min` overrides it |
 | `--sandbox-namespace` | `SANDBOX_MCP_SANDBOX_NAMESPACE` | `sandbox-workloads` | Namespace for sandbox Pods |
 | `--sandbox-image` | `SANDBOX_MCP_SANDBOX_IMAGE` | `ghcr.io/quangnguyenn98/sandbox-image:0.1.0` | Pin by digest in production |
 | `--sandbox-image-pull-policy` | `SANDBOX_MCP_SANDBOX_IMAGE_PULL_POLICY` | `IfNotPresent` | `Always`, `IfNotPresent`, or `Never` |
@@ -186,14 +204,61 @@ table). Secrets are never passed as flags.
 | `--tmp-size-limit` | `SANDBOX_MCP_TMP_SIZE_LIMIT` | `1Gi` | `/tmp` emptyDir |
 | `--ephemeral-storage-request` / `--ephemeral-storage-limit` | `SANDBOX_MCP_EPHEMERAL_STORAGE_REQUEST` / `SANDBOX_MCP_EPHEMERAL_STORAGE_LIMIT` | `6Gi` / `6Gi` | Covers rootfs + emptyDir volumes |
 
-The token must be at least 16 ASCII characters without whitespace; 32 random
-bytes are recommended. Token values are never logged. The server fails closed
-at startup if the token is missing, invalid, or ambiguous (both env and file).
+### Authentication and tokens
+
+Token values must be 16–4096 ASCII characters with no whitespace or control
+characters; 32 random bytes are recommended. Token values and `Authorization`
+headers are never logged. Tokens are read once at startup: rotation requires
+restarting the pod (or Deployment rollout). The server fails closed at startup
+if configuration is missing, invalid, or ambiguous.
+
+- **Legacy single token (unchanged default)**: configure exactly one of the
+  env var named by `SANDBOX_MCP_TOKEN_ENV` (default `SANDBOX_MCP_TOKEN`) or
+  `--token-file` / `SANDBOX_MCP_TOKEN_FILE`. It is an implicit identity with id
+  `default` and no per-token rate-limit override.
+- **Optional multi-token config**: configure exactly one of
+  `SANDBOX_MCP_TOKENS` (inline JSON) or `SANDBOX_MCP_TOKENS_FILE` (path to a
+  regular file, max 512 KiB). The JSON is an array of up to 64 objects:
+  `[{"id":"zeroclaw","token":"<16..4096 chars>","rate_limit_per_min":60}]`.
+  `id` must match `[a-z0-9][a-z0-9_-]{0,31}` and be unique; the id `default`
+  is reserved and rejected in multi-token config. `token` uses the same
+  validation as the single token. `rate_limit_per_min` is optional: omit it to
+  use the global default, `0` to disable limiting for that token, or a value
+  in `1..=1000000`. Unknown fields are rejected. Empty lists and duplicate ids
+  fail startup.
+- **Mutually exclusive modes**: using a legacy single-token setting together
+  with a multi-token setting fails closed, as does setting both env and file
+  forms within either mode.
+- Authentication compares the presented token against every configured token
+  digest in constant time (no early exit on match); failure always returns the
+  same generic `401` with `WWW-Authenticate: Bearer realm="sandbox-mcp"` and an
+  empty body, and never consumes rate-limit tokens. Token ids (never values)
+  become the request identity used by audit logs and metrics.
+
+### Rate limiting
+
+Each token identity has an in-memory token bucket: capacity is the effective
+per-minute limit (the burst), refilled continuously at `limit / 60` tokens per
+second. The effective limit is the token's `rate_limit_per_min` when present,
+otherwise `SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN` (default `0` = disabled);
+`0` disables limiting for that identity. State is per replica and resets on
+process restart; with the single-replica design, limits apply to the running
+server instance only.
+
+- Limiting runs after successful auth on authenticated `/mcp` requests only.
+  `/healthz`, `/readyz`, and `/metrics` are exempt; unauthenticated 401s do not
+  consume bucket tokens.
+- When limited, the server returns HTTP `429`, an integer
+  `Retry-After: <seconds>` header (`>= 1`), `Content-Type: application/json`,
+  and body
+  `{"error":{"code":"RATE_LIMITED","message":"..."}}`. The MCP handler does not
+  run for rejected requests; subsequent allowed requests proceed normally.
 
 HTTP endpoints:
 
 - `POST /mcp` (also `GET`/`DELETE` for MCP stream/session management): bearer
-  auth required; Streamable HTTP transport.
+  auth required; Streamable HTTP transport; `401` on auth failure, `429` with
+  `Retry-After` when rate-limited.
 - `GET /healthz`: liveness, no auth, returns `200 {"status":"ok"}`.
 - `GET /readyz`: readiness, no auth, returns `503` while shutting down. Startup
   re-adoption runs before listeners serve it; a failed initial list fails
@@ -297,11 +362,20 @@ Structured JSON logs go to stdout. Events include `sandbox_created`,
 `sandbox_adopt_*_deleted`, `sandbox_list`, `sandbox_limit_reached`,
 `sandbox_exec_background`,
 `sandbox_exec_background_error`, `sandbox_jobs`, `sandbox_kill`, `sandbox_ls`,
-`auth_failed`. Exec logs record a bounded single-line command preview, exit
+`auth_failed`, `auth_success`, `rate_limited`, `mcp_request`. Authentication,
+rate-limit, and authenticated HTTP request audit events include `token_id`
+(`default` for legacy single-token mode, configured id in multi-token mode;
+`auth_failed` has no token id and the failure metric uses `token_id="unknown"`).
+The HTTP/auth layer logs `token_id` for every authenticated `/mcp` request;
+tool-call events emitted inside the manager/backend layer do not currently
+carry `token_id` and can be correlated by request time/path, so keep the
+`mcp_request`/`auth_success` logs as the per-request identity audit record.
+Exec logs record a bounded single-line command preview, exit
 code, duration, timeout/truncation flags, output byte counts, and the log path
 when truncated — never full command output or file contents. Upload/download
 logs record path, size, encoding, and slice offsets/lengths. Job logs record
-job id, pid, status, and bounded previews. Token values are never logged.
+job id, pid, status, and bounded previews. Token values and `Authorization`
+headers are never logged.
 
 Prometheus metrics (on the metrics listener):
 
@@ -319,6 +393,8 @@ Prometheus metrics (on the metrics listener):
 | `sandbox_mcp_cleanup_failures_total` | counter | `kind` (`idle_ttl`, `max_lifetime`, `destroy`, `reset`, `orphan`, `shutdown`) |
 | `sandbox_mcp_file_transfer_total` | counter | `direction`, `outcome` |
 | `sandbox_mcp_file_transfer_bytes_total` | counter | `direction` |
+| `sandbox_mcp_auth_requests_total` | counter | `token_id`, `outcome` (`success`, `failure`); failures use `token_id="unknown"` |
+| `sandbox_mcp_rate_limited_total` | counter | `token_id` |
 | `sandbox_mcp_build_info` | gauge | — |
 
 ## Security caveats
@@ -341,10 +417,15 @@ multi-tenant sandbox service.
   including DNS) for code that should not reach the network. Network mode is
   immutable for the sandbox lifetime; use `sandbox_reset` (fresh empty
   workspace) to change it.
-- The bearer token is a shared secret between the client and `sandbox-mcp`;
-  rotate it by updating the Secret and restarting the Deployment. Anyone with
-  the token can run commands in the sandbox, so restrict client pods with the
-  NetworkPolicy label and keep the token in a Secret.
+- Bearer tokens are shared secrets between clients and `sandbox-mcp`; the
+  legacy single token is implicit id `default`, and multi-token mode lets you
+  give each client its own id and rate limit. Config is read once at startup,
+  so rotate tokens by updating the Secret/env/config and restarting the
+  Deployment. Anyone with a valid token can run commands in the sandbox, so
+  restrict client pods with the NetworkPolicy label and keep tokens in
+  Secrets. Rate limiting is in-memory per replica and resets on restart; it is
+  a per-token fairness/backpressure control, not a substitute for NetworkPolicy
+  or cluster-level DoS protection.
 - The server is a single-replica design with in-memory sandbox state. Do not
   scale it to multiple replicas. On restart, up to `max_sandboxes` newest
   surviving managed pods are re-adopted and older excess pods are deleted;

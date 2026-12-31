@@ -14,7 +14,8 @@ is a template overlay for them.
 
 | What | Where | Notes |
 |---|---|---|
-| Bearer token Secret | `sandbox-mcp/sandbox-mcp-token`, key `token` | Create out of band, never commit. At least 16 ASCII characters, no whitespace; 32 random bytes recommended. The server fails closed without it. |
+| Bearer token Secret | `sandbox-mcp/sandbox-mcp-token`, key `token` | Create out of band, never commit. At least 16 ASCII characters, no whitespace; 32 random bytes recommended. The server fails closed without it. This legacy single-token path is implicit id `default`; for optional multi-token identities/per-token limits, overlay the Deployment to use `SANDBOX_MCP_TOKENS_FILE` (mounted JSON Secret) or `SANDBOX_MCP_TOKENS` (inline JSON) instead, mutually exclusive with the single-token env/file. Config is read once at startup; rotation requires a pod restart. |
+| Optional rate limiting | `ConfigMap/sandbox-mcp-config` (`SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN`) | Default `0` disables. When >0, authenticated `/mcp` requests use a per-token token bucket (burst = limit, refill limit/60 per second); multi-token JSON may override per token (`0` disables that token). In-memory per replica, resets on restart; limited requests get `429` + `Retry-After` + JSON `RATE_LIMITED`. |
 | Kubernetes API egress CIDR | `NetworkPolicy/sandbox-mcp` egress rule | The base contains the RFC 5737 placeholder `192.0.2.0/24`. Replace it with your API server endpoint or service VIP. |
 | Image digests | `Deployment/sandbox-mcp` and `ConfigMap/sandbox-mcp-config` (`SANDBOX_MCP_SANDBOX_IMAGE`) | Pin both by digest for reproducible, tamper-evident releases. |
 | MCP client ingress | Pod label `sandbox-mcp.io/client: "true"` | The NetworkPolicy allows port 8080 from any namespace's pods carrying this label. |
@@ -80,7 +81,9 @@ is a template overlay for them.
 ## Notes and caveats
 
 - **Single replica only.** The active sandbox map (`SANDBOX_MCP_MAX_SANDBOXES`,
-  default 1, max 16) and per-sandbox TTL timers are in process memory. Scaling
+  default 1, max 16), per-sandbox TTL timers, auth token config (read once at
+  startup; rotate by restarting), and per-token rate-limit buckets are in
+  process memory. Scaling
   the Deployment above one replica multiplies the number of active sandboxes;
   the ResourceQuota allows `max_sandboxes + 1` pods only to give headroom for a
   terminating pod during replacement/destroy. On restart, the server re-adopts

@@ -66,6 +66,21 @@ pub struct Config {
     #[arg(long, env = "SANDBOX_MCP_TOKEN_FILE")]
     pub token_file: Option<PathBuf>,
 
+    /// Path to a JSON file with multi-token identities (mutually exclusive
+    /// with the single-token environment variable/file and with
+    /// `SANDBOX_MCP_TOKENS`).
+    #[arg(long, env = "SANDBOX_MCP_TOKENS_FILE")]
+    pub tokens_file: Option<PathBuf>,
+
+    /// Default per-token rate limit in requests per minute (0 disables).
+    /// Per-token `rate_limit_per_min` values override this when present.
+    #[arg(
+        long,
+        env = "SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN",
+        default_value_t = 0
+    )]
+    pub default_rate_limit_per_min: u32,
+
     /// Namespace where sandbox pods are created.
     #[arg(
         long,
@@ -214,6 +229,12 @@ impl Config {
 
         if self.token_env.trim().is_empty() {
             return err("token environment variable name must not be empty".into());
+        }
+        if self.default_rate_limit_per_min > crate::auth::MAX_RATE_LIMIT_PER_MIN {
+            return err(format!(
+                "default rate limit must not exceed {} requests per minute",
+                crate::auth::MAX_RATE_LIMIT_PER_MIN
+            ));
         }
         if self.sandbox_namespace.trim().is_empty() {
             return err("sandbox namespace must not be empty".into());
@@ -430,6 +451,8 @@ mod tests {
         assert_eq!(config.max_file_bytes, 2 * 1024 * 1024);
         assert_eq!(config.max_jobs, 8);
         assert_eq!(config.max_sandboxes, 1);
+        assert_eq!(config.default_rate_limit_per_min, 0);
+        assert!(config.tokens_file.is_none());
         assert_eq!(config.sandbox_namespace, "sandbox-workloads");
         assert_eq!(
             config.sandbox_image,
@@ -491,6 +514,19 @@ mod tests {
         assert!(c.validate().is_ok());
         c.max_sandboxes = 17;
         assert!(c.validate().is_err());
+
+        let mut c = config();
+        c.default_rate_limit_per_min = crate::auth::MAX_RATE_LIMIT_PER_MIN;
+        assert!(c.validate().is_ok());
+        c.default_rate_limit_per_min = crate::auth::MAX_RATE_LIMIT_PER_MIN + 1;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn default_rate_limit_flag_parses() {
+        let config = Config::parse_from(["sandbox-mcp", "--default-rate-limit-per-min", "60"]);
+        config.validate().expect("rate limit 60 is valid");
+        assert_eq!(config.default_rate_limit_per_min, 60);
     }
 
     #[test]

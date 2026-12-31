@@ -114,7 +114,13 @@ A full placeholder file is in
 ## Network and auth checklist
 
 - Create the `sandbox-mcp-token` Secret in the `sandbox-mcp` namespace (key
-  `token`) and inject the same value into the ZeroClaw config template.
+  `token`) and inject the same value into the ZeroClaw config template. This
+  single-token setup is unchanged and authenticates as implicit id `default`.
+  For per-client identities/limits, configure `SANDBOX_MCP_TOKENS_FILE` or
+  `SANDBOX_MCP_TOKENS` instead (mutually exclusive with `SANDBOX_MCP_TOKEN`)
+  and give ZeroClaw its token from that JSON; rotation requires a server pod
+  restart. If the server returns `429` with `Retry-After`, the client should
+  back off and retry after the indicated seconds.
 - Label the ZeroClaw Pod with `sandbox-mcp.io/client: "true"` so the
   `sandbox-mcp` NetworkPolicy allows ingress on port 8080.
 - Keep the sandbox-mcp Service ClusterIP; do not expose it outside the

@@ -39,3 +39,14 @@ data:
   # Add extra Host headers here (comma-separated) if clients use a different
   # service DNS name, for example "sandbox-mcp.monitoring.svc.cluster.local".
   SANDBOX_MCP_ALLOWED_HOSTS: ""
+  # Rate limiting is disabled by default (0). When set, authenticated /mcp
+  # requests use a per-token token bucket with this default limit (requests
+  # per minute) unless multi-token config sets a per-token override (0
+  # disables that token). State is in-memory per replica and resets on restart.
+  SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN: "0"
+  # Auth is configured outside this ConfigMap: the Deployment injects the
+  # single-token Secret (SANDBOX_MCP_TOKEN, implicit id "default"). Multi-token
+  # mode is mutually exclusive with single-token config and is configured with
+  # SANDBOX_MCP_TOKENS_FILE (mounted JSON file) or SANDBOX_MCP_TOKENS (inline
+  # JSON) using a separate Secret/overlay; tokens are read once at startup, so
+  # rotation requires a pod restart. Never put token values in this ConfigMap.

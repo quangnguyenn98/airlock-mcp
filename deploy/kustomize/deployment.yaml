@@ -49,6 +49,10 @@ spec:
           env:
             # Secret is created by the operator, not committed to git. The
             # server fails closed at startup if the token is missing or short.
+            # For optional multi-token identities/per-token rate limits, replace
+            # this with the mutually exclusive SANDBOX_MCP_TOKENS_FILE (mounted
+            # JSON Secret) or SANDBOX_MCP_TOKENS (inline JSON Secret env); token
+            # config is read once at startup and rotation requires a rollout.
             - name: SANDBOX_MCP_TOKEN
               valueFrom:
                 secretKeyRef:

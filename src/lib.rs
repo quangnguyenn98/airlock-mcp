@@ -20,4 +20,5 @@ pub mod manager;
 pub mod mcp;
 pub mod metrics;
 pub mod paths;
+pub mod rate_limit;
 pub mod server;
