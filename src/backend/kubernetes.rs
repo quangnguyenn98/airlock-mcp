@@ -1017,6 +1017,12 @@ mod tests {
         assert_eq!(spec.host_network, None);
         assert_eq!(spec.host_pid, None);
         assert_eq!(spec.host_ipc, None);
+        assert!(spec.image_pull_secrets.as_ref().is_none_or(Vec::is_empty));
+        assert!(spec.dns_policy.is_none());
+        assert!(spec.dns_config.is_none());
+        assert!(spec.node_name.is_none());
+        assert!(spec.node_selector.is_none());
+        assert!(spec.tolerations.as_ref().is_none_or(Vec::is_empty));
         assert_eq!(spec.init_containers.as_ref().map_or(0, Vec::len), 0);
         assert_eq!(
             spec.priority_class_name.as_deref(),
@@ -1045,10 +1051,17 @@ mod tests {
             container.command,
             Some(vec!["sleep".to_owned(), "infinity".to_owned()])
         );
-        let env: BTreeMap<_, _> = container
-            .env
-            .as_ref()
-            .unwrap()
+        assert!(container.ports.as_ref().is_none_or(Vec::is_empty));
+        assert!(container.env_from.as_ref().is_none_or(Vec::is_empty));
+        let env_vars = container.env.as_ref().unwrap();
+        for env_var in env_vars {
+            assert!(
+                env_var.value_from.is_none(),
+                "{} must not use env.valueFrom",
+                env_var.name
+            );
+        }
+        let env: BTreeMap<_, _> = env_vars
             .iter()
             .map(|e| (e.name.as_str(), e.value.as_deref().unwrap()))
             .collect();

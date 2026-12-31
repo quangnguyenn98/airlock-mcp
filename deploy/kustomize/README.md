@@ -37,12 +37,20 @@ is a template overlay for them.
   two sandbox pods) and **LimitRange** (default/max 2 CPU, 2 GiB memory, 6 GiB
   ephemeral-storage).
 - **ValidatingAdmissionPolicy + Binding** (fail closed, `validationActions:
-  [Deny]`) on every Pod in `sandbox-workloads`. It requires `runtimeClassName:
-  gvisor`, `automountServiceAccountToken: false`, no host namespaces, no
+  [Deny]`) on Pod `CREATE` and `UPDATE` in `sandbox-workloads`. It requires
+  `runtimeClassName: gvisor`, `automountServiceAccountToken: false`,
+  `enableServiceLinks: false`, no host namespaces, no `hostPort`, no
+  `envFrom` or `env[].valueFrom` references, no `imagePullSecrets`, no
   privileged containers, seccomp `RuntimeDefault`, drop `ALL` capabilities with
   at most the minimal package-manager allowlist, only `emptyDir` volumes, the
   exact sandbox image from `sandbox-mcp-config`, required labels, and resource
-  requests/limits. The allowed image is read from the `sandbox-mcp-config`
+  requests/limits. DNS must stay default (`dnsPolicy` absent or `ClusterFirst`,
+  `dnsConfig` absent/empty) and placement overrides are denied: `nodeName` is
+  absent on create and may only keep its assigned value on update (scheduler
+  binding uses `pods/binding`, not matched by the policy), `nodeSelector` is
+  empty except the base RuntimeClass's `kubernetes.io/os: linux`, and
+  `tolerations` is empty except the API server's default not-ready/unreachable
+  tolerations. The allowed image is read from the `sandbox-mcp-config`
   ConfigMap via `paramRef`, so server config and admission cannot drift; if the
   ConfigMap is missing the binding denies.
 - **Deployment `sandbox-mcp`**: one replica (`Recreate` strategy), non-root uid
@@ -68,8 +76,11 @@ is a template overlay for them.
   probe traffic against NetworkPolicy. If `/healthz` probes fail after applying,
   add an ingress rule on port 8080 allowing your node CIDR.
 - **gVisor on all schedulable nodes.** `RuntimeClass/gvisor` selects
-  `kubernetes.io/os: linux`; add a `nodeSelector` matching only nodes with the
-  `runsc` handler if your cluster is mixed.
+  `kubernetes.io/os: linux` through its `scheduling.nodeSelector`, which the
+  admission policy allows. To restrict sandbox Pods to nodes with the `runsc`
+  handler on a mixed cluster, change the RuntimeClass
+  `scheduling.nodeSelector` (not a Pod `nodeSelector`, which is denied) and
+  update the admission policy's nodeSelector allowlist to match.
 - **Namespace renames.** Manifests hardcode `sandbox-mcp` and
   `sandbox-workloads`; a downstream overlay that needs different names should
   rewrite namespaces/references consistently (and the admission policy's
