@@ -15,7 +15,8 @@ is a template overlay for them.
 | What | Where | Notes |
 |---|---|---|
 | Bearer token Secret | `sandbox-mcp/sandbox-mcp-token`, key `token` | Create out of band, never commit. At least 16 ASCII characters, no whitespace; 32 random bytes recommended. The server fails closed without it. This legacy single-token path is implicit id `default`; for optional multi-token identities/per-token limits, overlay the Deployment to use `SANDBOX_MCP_TOKENS_FILE` (mounted JSON Secret) or `SANDBOX_MCP_TOKENS` (inline JSON) instead, mutually exclusive with the single-token env/file. Config is read once at startup; rotation requires a pod restart. |
-| Optional rate limiting | `ConfigMap/sandbox-mcp-config` (`SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN`) | Default `0` disables. When >0, authenticated `/mcp` requests use a per-token token bucket (burst = limit, refill limit/60 per second); multi-token JSON may override per token (`0` disables that token). In-memory per replica, resets on restart; limited requests get `429` + `Retry-After` + JSON `RATE_LIMITED`. |
+| Optional rate limiting | `ConfigMap/sandbox-mcp-config` (`SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN`, `SANDBOX_MCP_AUTH_FAILURE_RATE_LIMIT_PER_MIN`) | Default per-token limit `0` disables. When >0, every HTTP request to `/mcp` (initialize, notifications, SSE GET/DELETE, every tools/call) uses a per-token token bucket (burst = limit, refill limit/60 per second); multi-token JSON may override per token (`0` disables that token). Failed authentication has a separate process-local bucket (default `60` failures/min, `0` disables) that returns `429` + `Retry-After` + JSON `RATE_LIMITED` instead of `401` when exceeded, without affecting valid tokens. State is per-process in memory, resets on restart; limited requests get `429` + `Retry-After` + JSON `RATE_LIMITED`. |
+| Admission-policy namespace label | `Namespace/sandbox-workloads` (`sandbox-mcp.io/admission-policy: "enforced"`), binding selector, ClusterRole `resourceNames` | The server verifies the configured sandbox namespace exists and carries `sandbox-mcp.io/admission-policy=enforced` at startup and fails closed otherwise. Deploying to a different namespace requires updating the namespace label, the binding `namespaceSelector` (which selects that label), and the ClusterRole `resourceNames` granting `get` on the namespace. |
 | Kubernetes API egress CIDR | `NetworkPolicy/sandbox-mcp` egress rule | The base contains the RFC 5737 placeholder `192.0.2.0/24`. Replace it with your API server endpoint or service VIP. |
 | Image digests | `Deployment/sandbox-mcp` and `ConfigMap/sandbox-mcp-config` (`SANDBOX_MCP_SANDBOX_IMAGE`) | Pin both by digest for reproducible, tamper-evident releases. |
 | MCP client ingress | Pod label `sandbox-mcp.io/client: "true"` | The NetworkPolicy allows port 8080 from any namespace's pods carrying this label. |
@@ -24,16 +25,26 @@ is a template overlay for them.
 ## What the base creates
 
 - **Namespaces**: `sandbox-mcp` (control plane, Pod Security `restricted`) and
-  `sandbox-workloads` (sandboxes, Pod Security `baseline`).
+  `sandbox-workloads` (sandboxes, Pod Security `baseline`, label
+  `sandbox-mcp.io/admission-policy: "enforced"`).
   `baseline` is intentional: sandboxes run as root *inside* gVisor with a
   writable rootfs and explicit capabilities so `apt-get`/`pip`/`npm` work.
   `restricted` would reject that. The admission policy below is stricter than
-  both profiles and fails closed.
+  both profiles and fails closed; it enforces a defined subset of Pod fields
+  and does not explicitly constrain every field (for example `hostUsers`,
+  `shareProcessNamespace`, `hostAliases`, affinity/schedulingGates, or
+  volumeMount paths), so gVisor and Pod Security admission provide defense in
+  depth. The server refuses to start unless the configured sandbox namespace
+  exists and carries `sandbox-mcp.io/admission-policy=enforced`.
 - **RuntimeClass `gvisor`** with handler `runsc`. See `docs/talos-gvisor.md`.
 - **PriorityClass `sandbox-workloads-low`** (`value: -100`,
   `preemptionPolicy: Never`) so sandboxes cannot preempt production pods.
 - **ServiceAccount/Role/RoleBinding** scoped to `sandbox-workloads` only:
   pods get/list/watch/create/delete, pods/exec create/get, pods/log get.
+  **ClusterRole/ClusterRoleBinding** `sandbox-mcp-namespace-reader` grants only
+  `get` on `namespaces` with `resourceNames: ["sandbox-workloads"]` (namespaces
+  are cluster-scoped so a namespaced Role cannot grant this; the server reads
+  its sandbox namespace at startup for the admission-policy guard).
 - **ResourceQuota** for the default `SANDBOX_MCP_MAX_SANDBOXES=1`: `pods: "2"`
   (`max_sandboxes + 1` for terminating headroom) and aggregate CPU, memory, and
   ephemeral-storage caps aligned with `(max_sandboxes + 1)` sandbox pods, plus
@@ -41,8 +52,12 @@ is a template overlay for them.
   For `max_sandboxes > 1`, scale the quota together with the ConfigMap value;
   see the optional `deploy/overlays/example/patch-max-sandboxes.yaml` example.
 - **ValidatingAdmissionPolicy + Binding** (fail closed, `validationActions:
-  [Deny]`) on Pod `CREATE` and `UPDATE` in `sandbox-workloads`. It requires
-  `runtimeClassName: gvisor`, `automountServiceAccountToken: false`,
+  [Deny, Audit]`) on Pod `CREATE` and `UPDATE` for namespaces matching
+  `sandbox-mcp.io/admission-policy=enforced` via the binding's
+  `namespaceSelector` (the policy has no hardcoded namespace
+  `matchConditions`; `Audit` records denials/probes without admitting
+  anything). It requires `runtimeClassName: gvisor`,
+  `automountServiceAccountToken: false`,
   `enableServiceLinks: false`, no host namespaces, no `hostPort`, no
   `envFrom` or `env[].valueFrom` references, no `imagePullSecrets`, no
   privileged containers, seccomp `RuntimeDefault`, drop `ALL` capabilities with
@@ -62,6 +77,9 @@ is a template overlay for them.
 - **Deployment `sandbox-mcp`**: one replica (`Recreate` strategy), non-root uid
   65532, read-only rootfs, dropped capabilities, seccomp `RuntimeDefault`,
   50m/128Mi requests, 500m/256Mi limits, HTTP probes on `/healthz`/`/readyz`.
+  The base image tag `ghcr.io/quangnguyenn98/sandbox-mcp:0.7.2` tracks the
+  `Cargo.toml` package version (checked by `ci/hygiene-check.sh`); overlays
+  must pin the server image by digest for reproducible deployments.
 - **Service `sandbox-mcp`** (ClusterIP): port 8080 (`http`) and 9090
   (`metrics`).
 - **NetworkPolicies**:
@@ -102,8 +120,12 @@ is a template overlay for them.
   update the admission policy's nodeSelector allowlist to match.
 - **Namespace renames.** Manifests hardcode `sandbox-mcp` and
   `sandbox-workloads`; a downstream overlay that needs different names should
-  rewrite namespaces/references consistently (and the admission policy's
-  `matchConditions`, `matchResources`, and `paramRef`).
+  rewrite namespaces/references consistently and update: the namespace label
+  `sandbox-mcp.io/admission-policy=enforced` on the sandbox namespace, the
+  binding `namespaceSelector` (already label-based), the ClusterRole
+  `resourceNames` granting `get` on the server's namespace, and `paramRef`
+  (plus the Role/RoleBinding namespace and ConfigMap references). The server
+  fails closed at startup if the namespace is not labeled enforced.
 - **ServiceMonitor** is optional because the CRD is not present in every
   cluster: add `deploy/kustomize/optional/monitoring` from an overlay when
   Prometheus Operator is installed.

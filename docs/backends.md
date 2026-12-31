@@ -37,9 +37,17 @@ Contract notes:
   `capture_limit_bytes` per stream (continuing to drain so the remote process
   is never blocked), and reports the exit code, timeout flag, and truncation
   flags. The manager then applies the combined 256 KiB output limit and
-  truncation marker. When `full_log_path` is set, the backend persists the full
-  combined stdout+stderr inside the sandbox at that workspace-relative path;
-  the manager only exposes it as `log_path` when output was truncated.
+  truncation marker. When `full_log_path` is set, the backend retains the full
+  combined stdout+stderr inside the sandbox at that workspace-relative path
+  only when output exceeds `capture_limit_bytes` (small outputs leave no log
+  file) and applies bounded retention: at most the newest 20
+  `.airlock/exec/*.log` files and at most 32 MiB total, pruning oldest first and
+  never pruning the current truncated log (pruning failures must not change
+  exit status/output). The manager only exposes the path as `log_path` when
+  output was truncated. Timeout classification must be unambiguous: the
+  wrapper enforces TERM at the deadline then KILL after ~5 s and records an
+  actual timeout via a sidecar marker so a command legitimately exiting 124 is
+  not `timed_out` and exit 137 is not inferred as a timeout.
   Remembered `cwd` is manager state
   (per sandbox, reset on destroy/re-adopt), not backend state.
 - `upload`/`download` enforce the workspace boundary and `max_bytes`, reject
@@ -103,17 +111,34 @@ Contract notes:
     6Gi, `/workspace` emptyDir 4Gi, `/tmp` emptyDir 1Gi.
   - No service account token, PVC, hostPath, Secret, ConfigMap, or host
     namespaces.
+- Startup fails closed unless the configured sandbox namespace exists and has
+  label `sandbox-mcp.io/admission-policy=enforced` (the admission policy
+  binding selects that label); a missing namespace, missing/wrong label, or
+  `get` failure exits before adopting sandboxes or serving. Success logs an
+  `admission_policy_verified` info event with the namespace.
 - Waits for the Pod to be `Running` with the container ready (create timeout,
   default 90 s), polling every 500 ms, and deletes the Pod on failure/timeout.
 - Exec uses `kube::Api::exec` with `AttachParams`: stdin/stdout/stderr streams,
   status object parsing for the exit code. Optional per-call env vars are
   passed via `env NAME=VALUE ... bash -lc <wrapper>`. Commands run through a
-  bash wrapper that re-validates `cwd` under `/workspace` with `realpath`,
-  wraps the command in `timeout --kill-after=5s --signal=TERM <timeout>s bash
-  -lc <command>`, and tees combined stdout+stderr into
-  `/workspace/.airlock/exec/<exec_id>.log` so truncation preserves full output.
-  The host side waits up to timeout + 10 s, then drops the attach stream. Exit
-  code 124 (or 137 after the timeout elapses) is reported as `timed_out`.
+  bash wrapper that re-validates `cwd` under `/workspace` with `realpath`
+  and runs an embedded Python watchdog that executes `bash -lc <command>` in a
+  new session: at the deadline it atomically writes a timeout sidecar marker
+  (`/workspace/.airlock/exec/<exec_id>.timeout`), sends TERM to the command
+  process group, then KILL after 5 s, returning 124. The server consults the
+  marker only for exit code 124 (no extra API roundtrip in the common case):
+  natural exit 124 is not timed out, exit 137 is never inferred as a timeout,
+  and host-side timeout reports `timed_out: true` with `exit_code: null`.
+  Combined stdout+stderr is teed to
+  `/workspace/.airlock/exec/<exec_id>.log` during the command; after streams
+  flush the wrapper deletes the log when its size fits within the capture
+  limit and retains it only for truncated output. Retained logs are pruned to
+  the newest 20 files / 32 MiB total (oldest first, never the current log;
+  prune failures are ignored). After the remote status reports exit, the
+  backend drains stdout/stderr reader tasks with a bounded grace timeout (up to
+  5 s) before dropping `AttachedProcess` so queued late frames are not lost;
+  the host-timeout path closes the attach stream first and drains with a
+  bounded grace.
 - Upload/download/list execute an embedded Python 3 helper inside the container
   (`python3 -I -B -c ...`). The helper walks path components from `/workspace`
   with `O_NOFOLLOW` + `dir_fd`, creates parent directories mode 0700, writes
@@ -139,7 +164,11 @@ Contract notes:
   deletion timestamp for startup re-adoption; `delete_existing` deletes by Pod
   name so malformed labeled Pods can be removed as orphans.
 - RBAC needs only `pods` get/list/watch/create/delete, `pods/exec`
-  create/get, and `pods/log` get in the sandbox namespace.
+  create/get, and `pods/log` get in the sandbox namespace, plus a cluster-scoped
+  `get` on `namespaces` restricted to the sandbox namespace via
+  `resourceNames` for the startup admission-policy label guard (namespaces are
+  cluster-scoped; deploy to another namespace by updating the namespace label,
+  binding selector, and ClusterRole `resourceNames`).
 
 ## Manager concurrency model
 
@@ -154,7 +183,10 @@ re-adoption, and orphan deletion cannot race with concurrent creates.
 - With `max_sandboxes=1`, `create` returns the existing active sandbox and
   preserves `NETWORK_MISMATCH` behavior.
 - With `max_sandboxes>1`, `create` always creates a new sandbox up to capacity
-  and returns `SANDBOX_LIMIT` when full. Tools with optional `sandbox_id`
+  and returns `SANDBOX_LIMIT` when full. Create/reset output includes an
+  additive optional `hint` reminding the caller to pass `sandbox_id` on later
+  calls only when `max_sandboxes > 1` (omitted for the single-sandbox default).
+  Tools with optional `sandbox_id`
   return `AMBIGUOUS_SANDBOX` when multiple sandboxes are active and the id is
   omitted; `sandbox_list` enumerates active sandboxes without mutating state.
 - Startup re-adoption calls `list_existing` and adopts the newest
@@ -167,7 +199,10 @@ re-adoption, and orphan deletion cannot race with concurrent creates.
 `FakeBackend` in `src/backend/fake.rs` keeps sandboxes/files/jobs in memory and
 returns scripted exec results (`push_exec_result`), records calls and network
 modes for assertions, simulates re-adoptable existing pods and list failures,
-simulates orphans, and stores simulated background job metadata and logs in its
+simulates orphans, mirrors exec log semantics (stores a combined log only when
+the scripted output would exceed the capture limit and applies the same newest
+20 files / 32 MiB retention bound), and stores simulated background job
+metadata and logs in its
 in-memory file map (`finish_job` lets tests mark a job exited).
 It provides **no isolation whatsoever**; it exists so `cargo test` passes
 without a cluster and so `--backend fake` can be used for local UI/MCP wiring.

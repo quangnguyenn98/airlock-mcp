@@ -29,9 +29,14 @@ the v1 Kubernetes gVisor backend.
   `sandbox-mcp.io/client: "true"` (plus metrics scraping from the monitoring
   namespace).
 - **`sandbox-mcp` server**: trusted control plane. It holds a scoped
-  ServiceAccount that can only manage Pods/exec/logs in the sandbox namespace.
+  ServiceAccount that can only manage Pods/exec/logs in the sandbox namespace,
+  plus a ClusterRole limited to `get` on its own sandbox namespace
+  (`resourceNames`) for the startup admission-policy guard.
 - **Kubernetes API and admission**: trusted. The ValidatingAdmissionPolicy
-  enforces the sandbox Pod contract fail-closed.
+  binding selects namespaces labeled `sandbox-mcp.io/admission-policy=enforced`
+  and enforces the defined sandbox Pod contract subset fail-closed; the server
+  verifies that namespace label at startup and fails closed before serving or
+  adopting sandboxes if it is missing or wrong.
 - **gVisor (`runsc`)**: the isolation boundary between sandbox syscalls and the
   host kernel. It is a user-space kernel, not a hardware virtual machine.
 
@@ -48,8 +53,10 @@ untrusted code ──syscalls──▶ gVisor runsc ──► host kernel
 
 ### Pod contract (server + admission policy)
 
-Every Pod in the sandbox namespace must satisfy all of the following
-(`deploy/kustomize/admission-policy.yaml`, fail closed):
+Every Pod in a namespace selected by the admission policy binding
+(`sandbox-mcp.io/admission-policy=enforced`) must satisfy the following
+enforced subset (`deploy/kustomize/admission-policy.yaml`, fail closed with
+`validationActions: [Deny, Audit]`):
 
 - `runtimeClassName: gvisor` (handler `runsc`); missing or `runc` is denied.
 - `restartPolicy: Never`, `activeDeadlineSeconds` set and ≤ 14400,
@@ -95,6 +102,24 @@ DefaultTolerationSeconds mutating admission plugins run before validation, so
 the policy allowlists only the base RuntimeClass nodeSelector and the default
 tolerations they inject.
 
+The policy does not explicitly constrain every Pod field (for example
+`hostUsers`, `shareProcessNamespace`, `hostAliases`, affinity/schedulingGates,
+and volumeMount paths are not checked by the policy expressions). gVisor plus
+baseline/restricted Pod Security admission are defense in depth, and the server
+constructs only the intended Pod shape; do not treat the policy as a complete
+Pod API allowlist.
+
+Fail-closed coverage guard: the `sandbox-workloads` Namespace carries
+`sandbox-mcp.io/admission-policy: "enforced"`; the binding's
+`matchResources.namespaceSelector` selects that label (there is no hardcoded
+namespace name in `matchConditions`). At startup `KubernetesGvisorBackend::new`
+reads the configured namespace and verifies it exists with
+`sandbox-mcp.io/admission-policy=enforced`; a missing namespace, missing or
+wrong label, or API failure (for example Forbidden) exits non-zero before
+adopting sandboxes or serving. Deploying to another namespace therefore
+requires updating the namespace label, the binding selector, and the ClusterRole
+`resourceNames` entry that grants `get` on the namespace.
+
 The server constructs this spec in `src/backend/kubernetes.rs` and unit tests
 assert every field. `HOME=/workspace` and `TMPDIR=/tmp`; `/workspace` is a 4 GiB
 `emptyDir`, `/tmp` a 1 GiB `emptyDir`. The container rootfs is writable but
@@ -112,11 +137,14 @@ ephemeral (inside the sandbox Pod).
   helper walks path components with `O_NOFOLLOW` and directory file descriptors
   so symlinks created by sandbox code cannot read or write outside `/workspace`.
 - Command output returned to the model is capped at 256 KiB combined with a
-  truncation marker. When truncated, the full combined output stays inside the
-  sandbox at `/workspace/.airlock/exec/<exec_id>.log` and is returned only as a
-  workspace-relative `log_path` the caller can bound-download. Server logs
-  contain bounded command previews and metadata, never full output or file
-  contents.
+  truncation marker. The full combined output is retained inside the sandbox
+  at `/workspace/.airlock/exec/<exec_id>.log` only when the output exceeds the
+  capture limit (small outputs leave no log file), and is returned only as a
+  workspace-relative `log_path` the caller can bound-download. Retained exec
+  logs are bounded to the newest 20 `.airlock/exec/*.log` files and at most
+  32 MiB total (oldest pruned first, never pruning the current truncated log;
+  pruning failures do not alter command status/output). Server logs contain
+  bounded command previews and metadata, never full output or file contents.
 - Per-call `env` for `sandbox_exec` is validated (max 64 vars / 32 KiB total,
   safe names, no NUL) and cannot override `HOME`, `TMPDIR`, or `PATH`. Values
   persist only for that invocation (or background job) and stay inside the
@@ -125,7 +153,10 @@ ephemeral (inside the sandbox Pod).
 - Background jobs write metadata and logs under `/workspace/.airlock/jobs/`
   inside the sandbox, are capped at `SANDBOX_MCP_MAX_JOBS` concurrent running
   jobs (default 8, max 64), support optional runtime timeouts, are killed with
-  the Pod, and do not extend idle TTL. Polling `sandbox_jobs` counts as tool
+  the Pod, and do not extend idle TTL. Background job log files are not
+  separately size-bounded; they are limited only by `max_jobs`, optional
+  timeouts, sandbox lifetime/destroy, and the `/workspace` emptyDir sizeLimit
+  (see residual risks). Polling `sandbox_jobs` counts as tool
   activity; `sandbox_kill` terminates the job process group with TERM then KILL.
 - `sandbox_ls` lists at most 1000 entries per call using `O_NOFOLLOW` directory
   descriptors, rejecting absolute paths, traversal, and symlink escapes.
@@ -154,8 +185,12 @@ ephemeral (inside the sandbox Pod).
   egress only DNS and the configured Kubernetes API endpoint.
 - A bearer token is required on every `/mcp` request and compared in constant
   time over SHA-256 digests against every configured token without early exit
-  on match. Missing/invalid tokens get a generic `401`; token values and
-  `Authorization` headers are never logged. The server fails closed on missing,
+  on match. `parse_bearer` trims surrounding optional whitespace (OWS) around
+  the presented credential; token values themselves cannot contain whitespace.
+  Under the failed-auth throttle threshold, missing/invalid tokens get a
+  generic `401`; beyond it, failed auth gets the structured `429` described
+  below; token values and `Authorization` headers are never logged. The server
+  fails closed on missing,
   invalid, duplicate, oversized, or mutually exclusive single/multi-token
   configuration. Legacy single-token config is the implicit identity `default`;
   multi-token JSON assigns validated unique ids (`default` reserved) and
@@ -163,15 +198,26 @@ ephemeral (inside the sandbox Pod).
   rotation requires a restart. Audit logs and metrics carry `token_id`, never
   token values; HTTP/auth logs are the per-request identity record (tool-call
   manager logs do not carry `token_id`).
-- Optional per-token token-bucket rate limiting applies after successful auth
-  to authenticated `/mcp` requests only (`/healthz`, `/readyz`, and `/metrics`
-  are exempt; 401s consume no tokens). Buckets are in memory per replica with
-  capacity equal to the per-minute limit and continuous refill at `limit / 60`
-  per second; state resets on restart. Limited requests return `429` with
-  `Retry-After` (`>= 1` second) and structured JSON `RATE_LIMITED` before the
-  MCP handler runs. This bounds per-token request bursts but is not a global
-  DoS defense (for example unauthenticated request floods are handled at
-  NetworkPolicy/ingress/cluster level).
+- Optional per-token token-bucket rate limiting counts every HTTP request to
+  `/mcp` (initialize, notifications, SSE GET/DELETE, and every `tools/call`)
+  and applies after successful auth; `/healthz`, `/readyz`, and `/metrics` are
+  exempt and unauthenticated failures do not consume per-token tokens. Buckets
+  are in process memory per replica with capacity equal to the per-minute limit
+  and continuous refill at `limit / 60` per second; state resets on restart.
+  Limited requests return `429` with `Retry-After` (`>= 1` second) and
+  structured JSON `RATE_LIMITED` before the MCP handler runs.
+- Failed authentication has its own process-local bucket
+  (`SANDBOX_MCP_AUTH_FAILURE_RATE_LIMIT_PER_MIN`, default 60, range 0..=1000000,
+  0 disables) independent of every token identity. Authentication still runs in
+  constant time first, so valid tokens are unaffected by invalid-token floods
+  and use their own buckets. Failures beyond the threshold return `429` with
+  `Retry-After >= 1` and the same `RATE_LIMITED` JSON body instead of `401`,
+  suppress per-request `auth_failed` warnings to avoid log flooding, always
+  increment `sandbox_mcp_auth_requests_total{token_id="unknown",outcome="failure"}`,
+  and also increment `sandbox_mcp_rate_limited_total{token_id="unknown"}`.
+  This bounds failure/auth log noise and bad-token request bursts but is not a
+  global DoS defense (for example unauthenticated request floods are also
+  handled at NetworkPolicy/ingress/cluster level).
 
 ### Lifecycle and resource bounds
 
@@ -195,7 +241,10 @@ ephemeral (inside the sandbox Pod).
   `sandbox_list` is a read-only snapshot of all active sandboxes (`sandbox_id`,
   label, network, adopted, creation/idle/max-lifetime timestamps, pod
   existence/phase, and `last_exec`) sorted deterministically by creation time
-  and id; it never extends idle TTL.
+  and id; it never extends idle TTL. When `max_sandboxes > 1`,
+  `sandbox_create` and `sandbox_reset` include an additive optional `hint`
+  reminding the caller to pass `sandbox_id` on subsequent calls (omitted when
+  `max_sandboxes == 1`).
 - Idle TTL (default 30 min) and hard maximum lifetime (default 4 h), with a
   background loop plus a check before every operation. In-flight operations
   pause idle expiry but not the max lifetime. `sandbox_extend` explicitly sets
@@ -209,9 +258,18 @@ ephemeral (inside the sandbox Pod).
   is wipe-only: `/workspace` is not snapshotted or restored (future work).
   Destroy/create failures are structured errors; with no active sandbox it
   returns `NO_ACTIVE_SANDBOX`.
-- `sandbox_exec` timeout default 120 s, max 600 s. Remote commands run under
-  GNU `timeout --kill-after=5s`; the host exec stream is dropped if the remote
-  stream hangs. Fresh `bash -lc` shell per call; filesystem persists. Background
+- `sandbox_exec` timeout default 120 s, max 600 s. A wrapper watchdog enforces
+  the deadline: it writes a sidecar timeout marker only when it actually fires,
+  sends TERM to the command process group, then KILL after about 5 s. The
+  server classifies `timed_out` deterministically: host-side timeout reports
+  `timed_out: true` with `exit_code: null`; wrapper-enforced timeout is
+  confirmed by consulting the marker only for ambiguous exit 124 (no extra API
+  roundtrip in the common case); a command that legitimately exits 124 is not
+  `timed_out`, and exit 137 is never inferred as a timeout. Output streams are
+  drained with a bounded grace period (up to 5 s) before the attached process
+  is dropped so commands that print a lot and exit immediately do not lose
+  queued frames; the host exec stream is dropped if the remote stream hangs.
+  Fresh `bash -lc` shell per call; filesystem persists. Background
   jobs accept the same timeout bound (omitted means run until sandbox destroy),
   are tracked per sandbox under the concurrent job cap, and die with that
   sandbox.
@@ -272,7 +330,8 @@ ephemeral (inside the sandbox Pod).
   multi-token identities and per-token rate limits label callers and bound
   request bursts, but they do not isolate sandboxes per token or add
   per-conversation sandbox keying, per-user quotas, or multi-tenant isolation.
-  Rate-limit state is per process and resets on restart. Raising
+  Rate-limit state (including the failed-auth bucket) is per process and resets
+  on restart. Raising
   `max_sandboxes` increases concurrency and resource exposure up to the
   configured limit, and scaling the Deployment horizontally can create more
   active sandboxes than configured and gives each replica its own rate-limit
@@ -280,8 +339,20 @@ ephemeral (inside the sandbox Pod).
 - **Background jobs and env values.** Background commands and per-call env
   values are visible to sandbox processes and survive only inside the sandbox
   workspace; a detached job can continue consuming sandbox CPU/memory until its
-  optional timeout or sandbox destroy. Treat job output and env values as
+  optional timeout or sandbox destroy. Background job logs under
+  `/workspace/.airlock/jobs/` are not size-bounded or TTL-pruned individually:
+  they are limited only by `max_jobs`, optional job timeouts, sandbox
+  lifetime/destroy, and the `/workspace` emptyDir sizeLimit, so a noisy job can
+  consume workspace space (or fill the emptyDir) until the sandbox is
+  destroyed. Treat job output and env values as
   untrusted sandbox data and avoid passing secrets through `env`.
+- **Admission policy field coverage.** The ValidatingAdmissionPolicy enforces
+  the listed subset of Pod fields, not every Pod API field; fields such as
+  `hostUsers`, `shareProcessNamespace`, `hostAliases`,
+  affinity/schedulingGates, and volumeMount paths are not explicitly
+  constrained by policy expressions. gVisor isolation, baseline/restricted Pod
+  Security admission, and the server constructing only the intended Pod shape
+  are defense in depth; protect who can create Pods in the sandbox namespace.
 - **Token theft.** Anyone who can read a token Secret or the client config can
   run code in the sandbox with that token's identity and rate limit. Prefer
   per-client multi-token identities where possible, rotate exposed tokens by
@@ -302,7 +373,10 @@ ephemeral (inside the sandbox Pod).
 
 ## Deployment assumptions to preserve
 
-1. The ValidatingAdmissionPolicy and Binding are installed and not disabled;
+1. The ValidatingAdmissionPolicy and Binding are installed and not disabled,
+   the sandbox namespace carries `sandbox-mcp.io/admission-policy=enforced`,
+   and the binding's `namespaceSelector` selects that label (the server fails
+   closed at startup if the namespace label is missing/wrong or unreadable);
    `runtimeClassName: gvisor` maps to a real `runsc` RuntimeClass on every
    schedulable node. Restrict nodes through the RuntimeClass
    `scheduling.nodeSelector` (the base uses `kubernetes.io/os: linux`); a Pod
@@ -310,7 +384,9 @@ ephemeral (inside the sandbox Pod).
    updating the admission policy allowlist.
 2. The `sandbox-mcp` Role stays scoped to the sandbox namespace and does not
    gain `pods/attach`, `create pods` outside it, Secrets, or cluster-wide
-   permissions.
+   permissions beyond the ClusterRole `get` on its own sandbox namespace
+   (`resourceNames`). Deploying to another namespace requires updating the
+   namespace label, binding selector, and ClusterRole `resourceNames`.
 3. The sandbox NetworkPolicies are enforced by the CNI: `public` selects
    `sandbox-mcp.io/network: public` with the private/metadata exclusions kept,
    and `none` selects `sandbox-mcp.io/network: none` with empty ingress and

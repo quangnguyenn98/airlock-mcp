@@ -174,7 +174,7 @@ impl Metrics {
         let rate_limited_total = IntCounterVec::new(
             Opts::new(
                 METRIC_RATE_LIMITED_TOTAL,
-                "Total MCP requests rejected by the per-token rate limiter",
+                "Total MCP requests rejected by the per-token rate limiter or the failed-auth throttle (token_id=\"unknown\")",
             ),
             &["token_id"],
         )

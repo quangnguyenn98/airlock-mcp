@@ -1,4 +1,5 @@
-# Fail-closed admission policy for every Pod in sandbox-workloads.
+# Fail-closed admission policy for every Pod in namespaces labeled
+# sandbox-mcp.io/admission-policy=enforced (the base labels sandbox-workloads).
 #
 # The allowed container image is read from sandbox-mcp-config (in the
 # sandbox-mcp namespace) so the server and the admission policy cannot drift.
@@ -30,9 +31,9 @@ spec:
         operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
         scope: "Namespaced"
-  matchConditions:
-    - name: sandbox-namespace-only
-      expression: "request.namespace == 'sandbox-workloads'"
+  # Namespace selection is done by the binding below via
+  # sandbox-mcp.io/admission-policy=enforced so renaming the sandbox namespace
+  # only requires labeling it, not editing a hardcoded request.namespace match.
   validations:
     - expression: "object.spec.containers.size() == 1"
       message: "sandbox pods must have exactly one container"
@@ -141,7 +142,9 @@ metadata:
     app.kubernetes.io/name: sandbox-mcp
 spec:
   policyName: sandbox-mcp-pod-contract
-  validationActions: ["Deny"]
+  # Deny blocks non-compliant pods; Audit records denials (including policy
+  # probes) without admitting anything.
+  validationActions: ["Deny", "Audit"]
   paramRef:
     name: sandbox-mcp-config
     namespace: sandbox-mcp
@@ -149,4 +152,4 @@ spec:
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: sandbox-workloads
+        sandbox-mcp.io/admission-policy: enforced

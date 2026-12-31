@@ -81,6 +81,16 @@ pub struct Config {
     )]
     pub default_rate_limit_per_min: u32,
 
+    /// Failed-authentication throttle in failed attempts per minute (0
+    /// disables). Applies to unauthenticated failures only; valid tokens keep
+    /// their own per-token buckets.
+    #[arg(
+        long,
+        env = "SANDBOX_MCP_AUTH_FAILURE_RATE_LIMIT_PER_MIN",
+        default_value_t = crate::auth::DEFAULT_AUTH_FAILURE_RATE_LIMIT_PER_MIN
+    )]
+    pub auth_failure_rate_limit_per_min: u32,
+
     /// Namespace where sandbox pods are created.
     #[arg(
         long,
@@ -233,6 +243,12 @@ impl Config {
         if self.default_rate_limit_per_min > crate::auth::MAX_RATE_LIMIT_PER_MIN {
             return err(format!(
                 "default rate limit must not exceed {} requests per minute",
+                crate::auth::MAX_RATE_LIMIT_PER_MIN
+            ));
+        }
+        if self.auth_failure_rate_limit_per_min > crate::auth::MAX_RATE_LIMIT_PER_MIN {
+            return err(format!(
+                "auth failure rate limit must not exceed {} requests per minute",
                 crate::auth::MAX_RATE_LIMIT_PER_MIN
             ));
         }
@@ -452,6 +468,7 @@ mod tests {
         assert_eq!(config.max_jobs, 8);
         assert_eq!(config.max_sandboxes, 1);
         assert_eq!(config.default_rate_limit_per_min, 0);
+        assert_eq!(config.auth_failure_rate_limit_per_min, 60);
         assert!(config.tokens_file.is_none());
         assert_eq!(config.sandbox_namespace, "sandbox-workloads");
         assert_eq!(
@@ -520,6 +537,29 @@ mod tests {
         assert!(c.validate().is_ok());
         c.default_rate_limit_per_min = crate::auth::MAX_RATE_LIMIT_PER_MIN + 1;
         assert!(c.validate().is_err());
+
+        let mut c = config();
+        c.auth_failure_rate_limit_per_min = 0;
+        assert!(c.validate().is_ok());
+        c.auth_failure_rate_limit_per_min = crate::auth::MAX_RATE_LIMIT_PER_MIN;
+        assert!(c.validate().is_ok());
+        c.auth_failure_rate_limit_per_min = crate::auth::MAX_RATE_LIMIT_PER_MIN + 1;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn auth_failure_rate_limit_flag_and_env_parse() {
+        let config = Config::parse_from(["sandbox-mcp", "--auth-failure-rate-limit-per-min", "5"]);
+        config
+            .validate()
+            .expect("auth failure rate limit 5 is valid");
+        assert_eq!(config.auth_failure_rate_limit_per_min, 5);
+
+        let config = Config::parse_from(["sandbox-mcp", "--auth-failure-rate-limit-per-min", "0"]);
+        config
+            .validate()
+            .expect("0 disables auth failure throttling");
+        assert_eq!(config.auth_failure_rate_limit_per_min, 0);
     }
 
     #[test]

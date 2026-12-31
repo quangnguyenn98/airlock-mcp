@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Generic manual smoke test for the sandbox Pod admission contract.
-# It creates a valid sandbox-shaped Pod, checks that scheduler binding and a
+# It verifies that the sandbox namespace carries the fail-closed
+# sandbox-mcp.io/admission-policy=enforced label, that the binding selects that
+# label, creates a valid sandbox-shaped Pod, checks that scheduler binding and a
 # metadata update are accepted, then submits Pods with one forbidden field at
 # a time and expects the ValidatingAdmissionPolicy to deny each one.
+#
+# The sandbox-mcp server also refuses to start unless the configured sandbox
+# namespace exists and carries sandbox-mcp.io/admission-policy=enforced.
 #
 # This script mutates the cluster: run it only against a test cluster with the
 # admission policy installed, after reviewing it. It is NOT run by `cargo test`
@@ -37,6 +42,21 @@ if [[ -z "$SANDBOX_IMAGE" ]]; then
   exit 2
 fi
 echo "namespace=$NAMESPACE image=$SANDBOX_IMAGE suffix=$SUFFIX"
+
+# Fail-closed coverage guard: the namespace must opt in to the policy and the
+# binding must select that label rather than a hardcoded namespace name.
+namespace_policy_label="$(kubectl get namespace "$NAMESPACE" -o jsonpath='{.metadata.labels.sandbox-mcp\.io/admission-policy}' 2>/dev/null || true)"
+if [[ "$namespace_policy_label" != "enforced" ]]; then
+  echo "FAIL: namespace $NAMESPACE must carry label sandbox-mcp.io/admission-policy=enforced (got '${namespace_policy_label:-<missing>}')" >&2
+  exit 2
+fi
+echo "PASS: namespace $NAMESPACE carries sandbox-mcp.io/admission-policy=enforced"
+binding_selector="$(kubectl get validatingadmissionpolicybinding sandbox-mcp-pod-contract -o jsonpath='{.spec.matchResources.namespaceSelector.matchLabels.sandbox-mcp\.io/admission-policy}' 2>/dev/null || true)"
+if [[ "$binding_selector" != "enforced" ]]; then
+  echo "FAIL: ValidatingAdmissionPolicyBinding sandbox-mcp-pod-contract must select sandbox-mcp.io/admission-policy=enforced (got '${binding_selector:-<missing>}')" >&2
+  exit 2
+fi
+echo "PASS: admission policy binding selects sandbox-mcp.io/admission-policy=enforced"
 
 register_pod() {
   printf '%s\n' "$1" >> "$WORK/pods"

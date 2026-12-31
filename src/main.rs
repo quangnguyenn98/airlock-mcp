@@ -62,7 +62,10 @@ async fn run() -> Result<()> {
     let token_count = tokens.count();
     let rate_limits = tokens.effective_limits(config.default_rate_limit_per_min);
     let tokens = Arc::new(tokens);
-    let rate_limiter = Arc::new(RateLimiter::new(&rate_limits));
+    let rate_limiter = Arc::new(RateLimiter::with_auth_failure_limit(
+        &rate_limits,
+        config.auth_failure_rate_limit_per_min,
+    ));
 
     let metrics = Arc::new(Metrics::new().context("initialize metrics")?);
     let backend: Arc<dyn SandboxBackend> = match config.backend {
@@ -151,6 +154,7 @@ async fn run() -> Result<()> {
         token_source,
         token_count,
         default_rate_limit_per_min = config.default_rate_limit_per_min,
+        auth_failure_rate_limit_per_min = config.auth_failure_rate_limit_per_min,
         idle_ttl_seconds = config.idle_ttl_secs,
         max_lifetime_seconds = config.max_lifetime_secs,
         max_output_bytes = config.max_output_bytes,

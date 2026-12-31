@@ -39,11 +39,18 @@ data:
   # Add extra Host headers here (comma-separated) if clients use a different
   # service DNS name, for example "sandbox-mcp.monitoring.svc.cluster.local".
   SANDBOX_MCP_ALLOWED_HOSTS: ""
-  # Rate limiting is disabled by default (0). When set, authenticated /mcp
-  # requests use a per-token token bucket with this default limit (requests
-  # per minute) unless multi-token config sets a per-token override (0
-  # disables that token). State is in-memory per replica and resets on restart.
+  # Rate limiting is disabled by default (0). When set, every HTTP request to
+  # /mcp counts (initialize, notifications, SSE GET/DELETE, and each
+  # tools/call) and uses a per-token token bucket with this default limit
+  # (requests per minute) unless multi-token config sets a per-token override
+  # (0 disables that token). Burst = limit, refill = limit/60 per second,
+  # state is per-process in memory and resets on restart.
   SANDBOX_MCP_DEFAULT_RATE_LIMIT_PER_MIN: "0"
+  # Failed-authentication throttle (failed /mcp requests per minute before
+  # returning 429 RATE_LIMITED instead of 401). Default 60; 0 disables.
+  # Dedicated process-local bucket independent of token identities; valid
+  # tokens are unaffected by invalid-token floods and keep their own buckets.
+  SANDBOX_MCP_AUTH_FAILURE_RATE_LIMIT_PER_MIN: "60"
   # Auth is configured outside this ConfigMap: the Deployment injects the
   # single-token Secret (SANDBOX_MCP_TOKEN, implicit id "default"). Multi-token
   # mode is mutually exclusive with single-token config and is configured with

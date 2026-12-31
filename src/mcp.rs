@@ -304,7 +304,10 @@ impl McpHandler {
 When max_sandboxes is 1 (the default), only one sandbox can be active: an existing sandbox is returned \
 with created=false when network is omitted or matches; a different explicit network returns \
 NETWORK_MISMATCH. When max_sandboxes is greater than 1 (configured maximum: {max_sandboxes}), each call \
-creates a new sandbox up to capacity and returns SANDBOX_LIMIT when full (no eviction or reuse). network \
+creates a new sandbox up to capacity and returns SANDBOX_LIMIT when full (no eviction or reuse); pass \
+the returned sandbox_id to tools on subsequent calls because omitting sandbox_id while multiple \
+sandboxes are active returns AMBIGUOUS_SANDBOX. The response includes hint when max_sandboxes is \
+greater than 1. network \
 is 'public' (default for a new sandbox: DNS plus public internet, private/metadata ranges blocked) or \
 'none' (no egress at all, including DNS), immutable for that sandbox lifetime. Limits: {} CPU, {} memory, \
 /workspace {} (emptyDir), /tmp {}; idle TTL {} minutes; max lifetime {} hours. The sandbox starts empty \
@@ -396,7 +399,8 @@ idle_expires_at, and max_lifetime_expires_at."
                 "Destroy the selected sandbox immediately and create a fresh empty sandbox with the same \
 label and network mode. Optional sandbox_id when one sandbox is active; with multiple active sandboxes \
 pass sandbox_id or the call returns AMBIGUOUS_SANDBOX. Returns a NEW sandbox_id and the \
-sandbox_create-style output with created=true. /workspace contents are NOT restored or snapshotted \
+sandbox_create-style output with created=true, including a hint to pass sandbox_id on later calls when \
+max_sandboxes is greater than 1. /workspace contents are NOT restored or snapshotted \
 (future work). Returns NO_ACTIVE_SANDBOX when no sandbox is active; destroy/create failures return \
 structured errors."
                     .to_owned(),
@@ -925,6 +929,7 @@ mod tests {
         assert_eq!(created["limits"]["cpu_limit"], "2");
         assert_eq!(created["idle_ttl_seconds"], 1800);
         assert_eq!(created["max_lifetime_seconds"], 14_400);
+        assert!(created.get("hint").is_none(), "{created}");
 
         backend.push_exec_result(Ok(crate::backend::ExecResult {
             exit_code: Some(0),

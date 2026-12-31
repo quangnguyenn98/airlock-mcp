@@ -62,6 +62,25 @@ async fn spawn_server_with_auth(
     tokens: TokenSet,
     rate_limits: &[u32],
 ) -> TestServer {
+    spawn_server_with_auth_limits(
+        backend,
+        adopt,
+        max_sandboxes,
+        tokens,
+        rate_limits,
+        sandbox_mcp::auth::DEFAULT_AUTH_FAILURE_RATE_LIMIT_PER_MIN,
+    )
+    .await
+}
+
+async fn spawn_server_with_auth_limits(
+    backend: Arc<FakeBackend>,
+    adopt: bool,
+    max_sandboxes: usize,
+    tokens: TokenSet,
+    rate_limits: &[u32],
+    auth_failure_limit: u32,
+) -> TestServer {
     let config = ManagerConfig {
         idle_ttl: Duration::from_mins(30),
         max_lifetime: Duration::from_hours(4),
@@ -82,7 +101,10 @@ async fn spawn_server_with_auth(
     let app = build_router_with_auth(
         manager,
         Arc::new(tokens),
-        Arc::new(RateLimiter::new(rate_limits)),
+        Arc::new(RateLimiter::with_auth_failure_limit(
+            rate_limits,
+            auth_failure_limit,
+        )),
         Arc::clone(&metrics),
         Arc::new(AtomicBool::new(true)),
         vec!["localhost".into(), "127.0.0.1".into()],
@@ -1501,6 +1523,8 @@ async fn v060_multi_sandbox_list_ambiguity_limit_and_destroy() {
     assert_eq!(first["created"], true);
     let id1 = first["sandbox_id"].as_str().unwrap().to_owned();
     assert_eq!(first["network"], "none");
+    let hint = first["hint"].as_str().expect("multi-sandbox hint");
+    assert!(hint.contains("sandbox_id"), "{hint}");
     assert_eq!(
         backend.network(&id1),
         Some(sandbox_mcp::backend::NetworkMode::None)
@@ -2221,4 +2245,130 @@ async fn v070_rate_limit_overrides_429_json_headers_and_non_mcp_exemption() {
     assert!(!metrics_text.contains(UNLIMITED_TOKEN), "{metrics_text}");
     assert!(!metrics_text.contains(BURST_TOKEN), "{metrics_text}");
     assert!(!metrics_text.contains(GLOBAL_TOKEN), "{metrics_text}");
+}
+
+#[tokio::test]
+async fn v072_failed_auth_throttle_returns_429_and_spares_valid_tokens() {
+    let tokens = TokenSet::single(BearerToken::new(TOKEN).unwrap());
+    let limits = tokens.effective_limits(0);
+    let server =
+        spawn_server_with_auth_limits(Arc::new(FakeBackend::new()), false, 1, tokens, &limits, 3)
+            .await;
+    let client = Client::new();
+    let url = format!("{}/mcp", server.base_url);
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}
+        }
+    });
+
+    // Under the failed-auth threshold: normal generic 401 behavior.
+    for _ in 0..3 {
+        let (status, headers, body) = post(
+            &client,
+            &url,
+            &initialize,
+            None,
+            Some("wrong-token-value-1234"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(headers.contains_key("www-authenticate"));
+        assert_eq!(body, "");
+    }
+
+    // Exceeding the failed-auth bucket returns the structured 429 shape.
+    for _ in 0..2 {
+        let (status, headers, body) = post(
+            &client,
+            &url,
+            &initialize,
+            None,
+            Some("wrong-token-value-1234"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = headers
+            .get("retry-after")
+            .expect("retry-after header")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry_after >= 1);
+        assert!(
+            headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/json"))
+        );
+        let payload: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(payload["error"]["code"], "RATE_LIMITED");
+    }
+
+    // Valid tokens are unaffected by the invalid-token flood and still reach
+    // the MCP handler using their own token bucket.
+    let session = initialize_session(&client, &url).await;
+    let (status, _, body) = post(
+        &client,
+        &url,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        Some(&session),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let metrics_text = server.metrics.encode().unwrap();
+    assert!(
+        metrics_text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"failure\",token_id=\"unknown\"} 5"
+        ),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("sandbox_mcp_rate_limited_total{token_id=\"unknown\"} 2"),
+        "{metrics_text}"
+    );
+
+    // 0 disables failed-auth throttling entirely.
+    let disabled_tokens = TokenSet::single(BearerToken::new(TOKEN).unwrap());
+    let disabled_limits = disabled_tokens.effective_limits(0);
+    let disabled_server = spawn_server_with_auth_limits(
+        Arc::new(FakeBackend::new()),
+        false,
+        1,
+        disabled_tokens,
+        &disabled_limits,
+        0,
+    )
+    .await;
+    let disabled_url = format!("{}/mcp", disabled_server.base_url);
+    for _ in 0..70 {
+        let (status, _, _) = post(
+            &client,
+            &disabled_url,
+            &initialize,
+            None,
+            Some("wrong-token-value-1234"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let metrics_text = disabled_server.metrics.encode().unwrap();
+    assert!(
+        metrics_text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"failure\",token_id=\"unknown\"} 70"
+        ),
+        "{metrics_text}"
+    );
+    assert!(
+        !metrics_text.contains("sandbox_mcp_rate_limited_total"),
+        "{metrics_text}"
+    );
 }
