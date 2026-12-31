@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 
 use super::{
-    BackendError, BackendStatus, CreateRequest, CreateResult, ExecRequest, ExecResult,
-    SandboxBackend,
+    BackendError, BackendStatus, BackgroundRequest, BackgroundStart, CreateRequest, CreateResult,
+    DirectoryEntry, DirectoryListing, DownloadRange, ExecRequest, ExecResult, JobInfo,
+    KillJobResult, SandboxBackend,
 };
 use crate::paths::validate_relative_path;
 
@@ -20,10 +21,19 @@ struct FakeSandbox {
     created_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone)]
+struct FakeJob {
+    info: JobInfo,
+    status: String,
+    exit_code: Option<i32>,
+}
+
 #[derive(Debug, Default)]
 struct FakeState {
     sandboxes: HashMap<String, FakeSandbox>,
     files: HashMap<String, HashMap<String, Vec<u8>>>,
+    jobs: HashMap<String, HashMap<String, FakeJob>>,
+    next_pid: u32,
     orphans: HashSet<String>,
     exec_results: VecDeque<Result<ExecResult, BackendError>>,
     create_error: Option<String>,
@@ -69,6 +79,28 @@ impl FakeBackend {
             .entry(sandbox_id.to_owned())
             .or_default()
             .insert(path.to_owned(), data.to_vec());
+    }
+
+    /// Mark a scripted background job as exited (test helper).
+    pub fn finish_job(&self, sandbox_id: &str, job_id: &str, exit_code: Option<i32>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(job) = state
+            .jobs
+            .get_mut(sandbox_id)
+            .and_then(|jobs| jobs.get_mut(job_id))
+        {
+            job.status = "exited".into();
+            job.exit_code = exit_code;
+            job.info.status = "exited".into();
+            job.info.exit_code = exit_code;
+            if let Ok(bytes) = serde_json::to_vec(&job.info) {
+                state
+                    .files
+                    .entry(sandbox_id.to_owned())
+                    .or_default()
+                    .insert(format!(".airlock/jobs/{job_id}.json"), bytes);
+            }
+        }
     }
 
     #[must_use]
@@ -162,19 +194,31 @@ impl SandboxBackend for FakeBackend {
     ) -> Result<ExecResult, BackendError> {
         let mut state = self.state.lock().unwrap();
         Self::require_sandbox(&state, sandbox_id)?;
+        let log_path = request.full_log_path.clone();
         state.last_exec = Some(request);
-        if let Some(result) = state.exec_results.pop_front() {
-            return result;
+        let result = if let Some(result) = state.exec_results.pop_front() {
+            result
+        } else {
+            Ok(ExecResult {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                timed_out: false,
+                duration: Duration::from_millis(1),
+            })
+        };
+        if let (Ok(raw), Some(log_path)) = (&result, log_path) {
+            let mut combined = raw.stdout.clone();
+            combined.extend_from_slice(&raw.stderr);
+            state
+                .files
+                .entry(sandbox_id.to_owned())
+                .or_default()
+                .insert(log_path, combined);
         }
-        Ok(ExecResult {
-            exit_code: Some(0),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            timed_out: false,
-            duration: Duration::from_millis(1),
-        })
+        result
     }
 
     async fn upload(
@@ -219,11 +263,227 @@ impl SandboxBackend for FakeBackend {
         Ok(data)
     }
 
+    async fn download_range(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        max_bytes: usize,
+    ) -> Result<DownloadRange, BackendError> {
+        validate_relative_path(path).map_err(|_| BackendError::PathEscape)?;
+        let state = self.state.lock().unwrap();
+        Self::require_sandbox(&state, sandbox_id)?;
+        let data = state
+            .files
+            .get(sandbox_id)
+            .and_then(|files| files.get(path))
+            .cloned()
+            .ok_or(BackendError::FileNotFound)?;
+        let total_bytes = data.len() as u64;
+        let start = usize::try_from(offset.min(total_bytes)).unwrap_or(data.len());
+        let want = length.unwrap_or(max_bytes as u64).min(max_bytes as u64);
+        let want = usize::try_from(want).unwrap_or(max_bytes);
+        let end = start.saturating_add(want).min(data.len());
+        Ok(DownloadRange {
+            data: data[start..end].to_vec(),
+            total_bytes,
+        })
+    }
+
+    async fn start_job(
+        &self,
+        sandbox_id: &str,
+        request: BackgroundRequest,
+    ) -> Result<BackgroundStart, BackendError> {
+        let mut state = self.state.lock().unwrap();
+        Self::require_sandbox(&state, sandbox_id)?;
+        state.next_pid = state.next_pid.saturating_add(1).max(1000);
+        let pid = state.next_pid;
+        let info = JobInfo {
+            job_id: request.job_id.clone(),
+            pid,
+            status: "running".into(),
+            exit_code: None,
+            log_path: request.log_path.clone(),
+            command_preview: request.command_preview,
+            started_at: request.started_at,
+            timeout_seconds: request.timeout_secs,
+        };
+        let metadata = serde_json::to_vec(&info).unwrap_or_default();
+        let jobs_dir = format!(".airlock/jobs/{}", request.job_id);
+        let files = state.files.entry(sandbox_id.to_owned()).or_default();
+        files.insert(format!("{jobs_dir}.json"), metadata);
+        files.insert(format!("{jobs_dir}.log"), Vec::new());
+        state.jobs.entry(sandbox_id.to_owned()).or_default().insert(
+            request.job_id,
+            FakeJob {
+                info,
+                status: "running".into(),
+                exit_code: None,
+            },
+        );
+        Ok(BackgroundStart { pid })
+    }
+
+    async fn list_jobs(&self, sandbox_id: &str) -> Result<Vec<JobInfo>, BackendError> {
+        let state = self.state.lock().unwrap();
+        Self::require_sandbox(&state, sandbox_id)?;
+        let mut jobs: Vec<JobInfo> = state
+            .jobs
+            .get(sandbox_id)
+            .map(|jobs| {
+                jobs.values()
+                    .map(|job| {
+                        let mut info = job.info.clone();
+                        info.status.clone_from(&job.status);
+                        info.exit_code = job.exit_code;
+                        info
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        jobs.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then(a.job_id.cmp(&b.job_id))
+        });
+        Ok(jobs)
+    }
+
+    async fn kill_job(
+        &self,
+        sandbox_id: &str,
+        job_id: &str,
+    ) -> Result<KillJobResult, BackendError> {
+        let mut state = self.state.lock().unwrap();
+        Self::require_sandbox(&state, sandbox_id)?;
+        let Some(job) = state
+            .jobs
+            .get_mut(sandbox_id)
+            .and_then(|jobs| jobs.get_mut(job_id))
+        else {
+            return Err(BackendError::JobNotFound);
+        };
+        if job.status == "exited" {
+            return Ok(KillJobResult {
+                job_id: job_id.to_owned(),
+                status: "already_exited".into(),
+                killed: false,
+                exit_code: job.exit_code,
+            });
+        }
+        job.status = "exited".into();
+        job.exit_code = Some(143);
+        job.info.status = "exited".into();
+        job.info.exit_code = Some(143);
+        let metadata = serde_json::to_vec(&job.info).unwrap_or_default();
+        let result = KillJobResult {
+            job_id: job_id.to_owned(),
+            status: "killed".into(),
+            killed: true,
+            exit_code: job.exit_code,
+        };
+        state
+            .files
+            .entry(sandbox_id.to_owned())
+            .or_default()
+            .insert(format!(".airlock/jobs/{job_id}.json"), metadata);
+        Ok(result)
+    }
+
+    async fn list_dir(
+        &self,
+        sandbox_id: &str,
+        path: Option<&str>,
+        long: bool,
+    ) -> Result<DirectoryListing, BackendError> {
+        use std::collections::BTreeMap;
+        let state = self.state.lock().unwrap();
+        Self::require_sandbox(&state, sandbox_id)?;
+        let files = state.files.get(sandbox_id);
+        let mut entries: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        if let Some(path) = path {
+            if files.is_some_and(|files| files.contains_key(path)) {
+                return Err(BackendError::Invalid("target is not a directory".into()));
+            }
+            let prefix = format!("{path}/");
+            let mut found = false;
+            if let Some(files) = files {
+                for (key, data) in files {
+                    let Some(rest) = key.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    found = true;
+                    match rest.split_once('/') {
+                        Some((name, _)) => {
+                            entries
+                                .entry(name.to_owned())
+                                .or_insert_with(|| ("dir".into(), 0));
+                        }
+                        None => {
+                            entries.insert(rest.to_owned(), ("file".into(), data.len() as u64));
+                        }
+                    }
+                }
+            }
+            if !found {
+                return Err(BackendError::FileNotFound);
+            }
+        } else if let Some(files) = files {
+            for (key, data) in files {
+                match key.split_once('/') {
+                    Some((name, _)) => {
+                        entries
+                            .entry(name.to_owned())
+                            .or_insert_with(|| ("dir".into(), 0));
+                    }
+                    None => {
+                        entries.insert(key.clone(), ("file".into(), data.len() as u64));
+                    }
+                }
+            }
+        }
+        let total = entries.len();
+        let truncated = total > 1000;
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let result = entries
+            .into_iter()
+            .take(1000)
+            .map(|(name, (kind, size))| {
+                if long {
+                    DirectoryEntry {
+                        name,
+                        kind: kind.clone(),
+                        size: Some(size),
+                        mode: Some(if kind == "dir" { "0755" } else { "0644" }.into()),
+                        mtime: Some(now.clone()),
+                    }
+                } else {
+                    DirectoryEntry {
+                        name,
+                        kind,
+                        size: None,
+                        mode: None,
+                        mtime: None,
+                    }
+                }
+            })
+            .collect();
+        Ok(DirectoryListing {
+            entries: result,
+            truncated,
+        })
+    }
+
     async fn destroy(&self, sandbox_id: &str) -> Result<bool, BackendError> {
         let mut state = self.state.lock().unwrap();
         state.destroy_calls += 1;
         let existed = state.sandboxes.remove(sandbox_id).is_some();
         state.files.remove(sandbox_id);
+        state.jobs.remove(sandbox_id);
         Ok(existed)
     }
 
@@ -243,6 +503,7 @@ impl SandboxBackend for FakeBackend {
         for id in &deleted {
             state.orphans.remove(id);
             state.files.remove(id);
+            state.jobs.remove(id);
         }
         Ok(deleted)
     }

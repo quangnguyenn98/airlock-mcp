@@ -14,6 +14,11 @@ pub trait SandboxBackend: Send + Sync {
     async fn exec(&self, sandbox_id: &str, request: ExecRequest) -> Result<ExecResult, BackendError>;
     async fn upload(&self, sandbox_id: &str, path: &str, data: &[u8], max_bytes: usize) -> Result<(), BackendError>;
     async fn download(&self, sandbox_id: &str, path: &str, max_bytes: usize) -> Result<Vec<u8>, BackendError>;
+    async fn download_range(&self, sandbox_id: &str, path: &str, offset: u64, length: Option<u64>, max_bytes: usize) -> Result<DownloadRange, BackendError>;
+    async fn start_job(&self, sandbox_id: &str, request: BackgroundRequest) -> Result<BackgroundStart, BackendError>;
+    async fn list_jobs(&self, sandbox_id: &str) -> Result<Vec<JobInfo>, BackendError>;
+    async fn kill_job(&self, sandbox_id: &str, job_id: &str) -> Result<KillJobResult, BackendError>;
+    async fn list_dir(&self, sandbox_id: &str, path: Option<&str>, long: bool) -> Result<DirectoryListing, BackendError>;
     async fn destroy(&self, sandbox_id: &str) -> Result<bool, BackendError>;
     async fn cleanup_orphans(&self, active_sandbox_id: Option<&str>) -> Result<Vec<String>, BackendError>;
 }
@@ -24,13 +29,31 @@ Contract notes:
 - `create` creates the sandbox and waits until it is ready to exec. On failure
   it must clean up partial resources.
 - `exec` runs `bash -lc <command>` in a fresh shell with the validated absolute
-  `cwd`, enforces the timeout (including killing processes), captures
-  stdout/stderr up to `capture_limit_bytes` per stream (continuing to drain so
-  the remote process is never blocked), and reports the exit code, timeout
-  flag, and truncation flags. The manager then applies the combined 256 KiB
-  output limit and truncation marker.
+  `cwd`, applies optional per-call `env` (already validated by the manager;
+  reserved `HOME`/`TMPDIR`/`PATH` never reach the backend), enforces the timeout
+  (including killing processes), captures stdout/stderr up to
+  `capture_limit_bytes` per stream (continuing to drain so the remote process
+  is never blocked), and reports the exit code, timeout flag, and truncation
+  flags. The manager then applies the combined 256 KiB output limit and
+  truncation marker. When `full_log_path` is set, the backend persists the full
+  combined stdout+stderr inside the sandbox at that workspace-relative path;
+  the manager only exposes it as `log_path` when output was truncated.
+  Remembered `cwd` is manager state
+  (per sandbox, reset on destroy/re-adopt), not backend state.
 - `upload`/`download` enforce the workspace boundary and `max_bytes`, reject
   symlink/traversal escapes, and treat the path as relative to `/workspace`.
+- `download_range` returns a byte slice (up to `max_bytes`) plus the total file
+  size so the manager can allow slices of files larger than the per-call cap
+  while keeping the full-download total-size cap and `OUT_OF_RANGE` checks.
+- `start_job`/`list_jobs`/`kill_job` persist job metadata under
+  `/workspace/.airlock/jobs/`, report `running`/`exited` status and exit code,
+  and terminate the job process group with TERM then KILL. The manager enforces
+  the concurrent running-job cap (`SANDBOX_MCP_MAX_JOBS`) and returns
+  `JOB_NOT_FOUND` for missing jobs. Jobs do not extend idle TTL and die with
+  the sandbox.
+- `list_dir` lists a workspace-relative directory without following symlinks,
+  returning at most 1000 entries plus a `truncated` flag; `long` adds size,
+  mode, and mtime.
 - `destroy` is idempotent and immediate: deleting a missing sandbox succeeds
   with `false`. It must not wait for running commands.
 - `cleanup_orphans` removes managed sandboxes other than `active_sandbox_id`
@@ -70,17 +93,30 @@ Contract notes:
 - Waits for the Pod to be `Running` with the container ready (create timeout,
   default 90 s), polling every 500 ms, and deletes the Pod on failure/timeout.
 - Exec uses `kube::Api::exec` with `AttachParams`: stdin/stdout/stderr streams,
-  status object parsing for the exit code. Commands run through a bash wrapper
-  that re-validates `cwd` under `/workspace` with `realpath` and wraps the
-  command in `timeout --kill-after=5s --signal=TERM <timeout>s bash -lc
-  <command>`. The host side waits up to timeout + 10 s, then drops the attach
-  stream. Exit code 124 (or 137 after the timeout elapses) is reported as
-  `timed_out`.
-- Upload/download execute an embedded Python 3 helper inside the container
+  status object parsing for the exit code. Optional per-call env vars are
+  passed via `env NAME=VALUE ... bash -lc <wrapper>`. Commands run through a
+  bash wrapper that re-validates `cwd` under `/workspace` with `realpath`,
+  wraps the command in `timeout --kill-after=5s --signal=TERM <timeout>s bash
+  -lc <command>`, and tees combined stdout+stderr into
+  `/workspace/.airlock/exec/<exec_id>.log` so truncation preserves full output.
+  The host side waits up to timeout + 10 s, then drops the attach stream. Exit
+  code 124 (or 137 after the timeout elapses) is reported as `timed_out`.
+- Upload/download/list execute an embedded Python 3 helper inside the container
   (`python3 -I -B -c ...`). The helper walks path components from `/workspace`
   with `O_NOFOLLOW` + `dir_fd`, creates parent directories mode 0700, writes
   files mode 0600, rejects symlinks/directories/non-regular files, and enforces
-  the configured per-file size limit. This avoids shell-quoting issues and symlink escapes.
+  the configured per-file size limit. Download slicing stats then seeks/reads
+  only the requested range. Directory listing opens the target directory with
+  `O_NOFOLLOW`, stats entries without following symlinks, and returns JSON with
+  up to 1000 entries. This avoids shell-quoting issues and symlink escapes.
+- Background jobs run a separate embedded Python helper that launches a
+  detached session leader (`start_new_session=True`) supervising
+  `bash -lc <command>` (optionally under GNU `timeout` when the caller supplied
+  a timeout), writes JSON metadata under `/workspace/.airlock/jobs/<job_id>.json`,
+  captures output to `/workspace/.airlock/jobs/<job_id>.log`, and records exit
+  status in a sidecar file. Listing derives `running`/`exited` from the exit
+  sidecar and process liveness; killing sends TERM then KILL to the process
+  group (`os.killpg`) and is idempotent.
 - `destroy` deletes the deterministic Pod with grace period 0. `status` gets
   the Pod and maps 404 to `exists: false`. `cleanup_orphans` lists Pods labeled
   `app.kubernetes.io/managed-by=sandbox-mcp` and deletes any not matching the
@@ -90,11 +126,13 @@ Contract notes:
 
 ## Fake backend (tests and local development)
 
-`FakeBackend` in `src/backend/fake.rs` keeps sandboxes/files in memory and
+`FakeBackend` in `src/backend/fake.rs` keeps sandboxes/files/jobs in memory and
 returns scripted exec results (`push_exec_result`), records calls for
-assertions, and simulates orphans. It provides **no isolation whatsoever**; it
-exists so `cargo test` passes without a cluster and so `--backend fake` can be
-used for local UI/MCP wiring. Never use it with untrusted input.
+assertions, simulates orphans, and stores simulated background job metadata
+and logs in its in-memory file map (`finish_job` lets tests mark a job exited).
+It provides **no isolation whatsoever**; it exists so `cargo test` passes
+without a cluster and so `--backend fake` can be used for local UI/MCP wiring.
+Never use it with untrusted input.
 
 ## Future backends
 

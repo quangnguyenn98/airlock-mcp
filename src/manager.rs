@@ -6,6 +6,7 @@
 //!
 //! All lifecycle timing uses `tokio::time::Instant` so tests can pause time.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
@@ -22,15 +23,22 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::backend::{
-    BackendError, CreateRequest, ExecRequest, ExecResult, ResourceLimits, SandboxBackend,
+    BackendError, BackgroundRequest, CreateRequest, DirectoryEntry, ExecRequest, ExecResult,
+    JobInfo, ResourceLimits, SandboxBackend,
 };
 use crate::config::Config;
 use crate::metrics::Metrics;
-use crate::paths::{validate_cwd, validate_label, validate_relative_path};
+use crate::paths::{
+    WORKSPACE_ROOT, resolve_cwd, validate_label, validate_ls_path, validate_relative_path,
+};
 
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const COMMAND_PREVIEW_CHARS: usize = 200;
 const COMMAND_PREVIEW_MAX_CHARS: usize = 120;
+const MAX_ENV_VARS: usize = 64;
+const MAX_ENV_BYTES: usize = 32 * 1024;
+const RESERVED_ENV_NAMES: &[&str] = &["HOME", "TMPDIR", "PATH"];
+const MAX_LS_ENTRIES: usize = 1000;
 
 /// Upload/download content encoding accepted by [`SandboxManager::upload`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +67,7 @@ pub struct ManagerConfig {
     pub exec_max_timeout: Duration,
     pub max_output_bytes: usize,
     pub max_file_bytes: usize,
+    pub max_jobs: usize,
     pub limits: ResourceLimits,
 }
 
@@ -72,6 +81,7 @@ impl From<&Config> for ManagerConfig {
             exec_max_timeout: config.exec_max_timeout(),
             max_output_bytes: config.max_output_bytes,
             max_file_bytes: config.max_file_bytes,
+            max_jobs: config.max_jobs,
             limits: config.resource_limits(),
         }
     }
@@ -97,6 +107,12 @@ pub enum ManagerError {
     InvalidPath(String),
     #[error("file not found")]
     FileNotFound,
+    #[error("{0}")]
+    OutOfRange(String),
+    #[error("job not found")]
+    JobNotFound,
+    #[error("{0}")]
+    JobLimit(String),
     #[error("sandbox is not running: {0}")]
     NotRunning(String),
     #[error("sandbox backend timed out")]
@@ -117,6 +133,9 @@ impl ManagerError {
             Self::FileTooLarge(_) => "FILE_TOO_LARGE",
             Self::InvalidPath(_) => "INVALID_PATH",
             Self::FileNotFound => "FILE_NOT_FOUND",
+            Self::OutOfRange(_) => "OUT_OF_RANGE",
+            Self::JobNotFound => "JOB_NOT_FOUND",
+            Self::JobLimit(_) => "JOB_LIMIT",
             Self::NotRunning(_) => "SANDBOX_NOT_RUNNING",
             Self::BackendTimeout => "BACKEND_TIMEOUT",
             Self::Backend(_) => "BACKEND_ERROR",
@@ -169,6 +188,8 @@ pub struct ExecOutput {
     pub truncated: bool,
     pub stdout_bytes: usize,
     pub stderr_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
 }
 
 /// Result of `sandbox_upload`.
@@ -188,6 +209,59 @@ pub struct DownloadOutput {
     pub size_bytes: usize,
     pub encoding: String,
     pub content: String,
+    pub offset: u64,
+    pub length: u64,
+    pub total_bytes: u64,
+    pub eof: bool,
+}
+
+/// Result of a background `sandbox_exec`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackgroundExecOutput {
+    pub sandbox_id: String,
+    pub background: bool,
+    pub job_id: String,
+    pub pid: u32,
+    pub log_path: String,
+    pub command_preview: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Result of `sandbox_jobs`.
+#[derive(Debug, Clone, Serialize)]
+pub struct JobsOutput {
+    pub sandbox_id: String,
+    pub jobs: Vec<JobInfo>,
+    pub max_jobs: usize,
+}
+
+/// Result of `sandbox_kill`.
+#[derive(Debug, Clone, Serialize)]
+pub struct KillOutput {
+    pub sandbox_id: String,
+    pub job_id: String,
+    pub status: String,
+    pub killed: bool,
+    pub exit_code: Option<i32>,
+}
+
+/// Result of `sandbox_ls`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LsOutput {
+    pub sandbox_id: String,
+    pub path: String,
+    pub entries: Vec<DirectoryEntry>,
+    pub truncated: bool,
+}
+
+/// Options for foreground `sandbox_exec`.
+#[derive(Debug, Clone, Default)]
+pub struct ExecOptions {
+    pub cwd: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub env: BTreeMap<String, String>,
 }
 
 /// Summary of the most recent exec call for `sandbox_status`.
@@ -232,9 +306,11 @@ pub struct DestroyOutput {
     pub destroyed: bool,
 }
 
+#[allow(clippy::struct_field_names)]
 struct Activity {
     last_activity: Instant,
     last_exec: Option<LastExecInfo>,
+    cwd: String,
 }
 
 struct ActiveSandbox {
@@ -243,6 +319,7 @@ struct ActiveSandbox {
     created_at_wall: OffsetDateTime,
     created_at: Instant,
     activity: StdMutex<Activity>,
+    jobs_lock: Mutex<()>,
     in_flight: AtomicUsize,
     destroyed: AtomicBool,
     cancel: CancellationToken,
@@ -267,7 +344,9 @@ impl ActiveSandbox {
             activity: StdMutex::new(Activity {
                 last_activity: now,
                 last_exec: None,
+                cwd: WORKSPACE_ROOT.to_owned(),
             }),
+            jobs_lock: Mutex::new(()),
             in_flight: AtomicUsize::new(0),
             destroyed: AtomicBool::new(false),
             cancel: CancellationToken::new(),
@@ -303,6 +382,21 @@ impl ActiveSandbox {
         let mut activity = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
         activity.last_activity = Instant::now();
         activity.last_exec = Some(info);
+    }
+
+    fn remembered_cwd(&self) -> String {
+        self.activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cwd
+            .clone()
+    }
+
+    fn set_cwd(&self, cwd: String) {
+        self.activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cwd = cwd;
     }
 
     fn in_flight(&self) -> usize {
@@ -383,7 +477,28 @@ impl SandboxManager {
             .set_active_sandboxes(i64::from(state.active.is_some()));
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    fn update_lifecycle_metrics(&self, active: &ActiveSandbox) {
+        let now = Instant::now();
+        let idle_elapsed = now.saturating_duration_since(active.last_activity());
+        let idle_remaining = self.config.idle_ttl.saturating_sub(idle_elapsed);
+        let idle_expires = OffsetDateTime::now_utc() + time_duration(idle_remaining);
+        let age_seconds = now
+            .saturating_duration_since(active.created_at)
+            .as_secs_f64();
+        self.metrics.set_sandbox_lifecycle(
+            &active.id,
+            idle_expires.unix_timestamp() as f64,
+            age_seconds,
+        );
+    }
+
+    fn clear_lifecycle_metrics(&self, sandbox_id: &str) {
+        self.metrics.clear_sandbox_lifecycle(sandbox_id);
+    }
+
     fn create_output(&self, active: &ActiveSandbox, created: bool) -> CreateOutput {
+        self.update_lifecycle_metrics(active);
         let now_wall = OffsetDateTime::now_utc();
         let now = Instant::now();
         let idle_elapsed = now.saturating_duration_since(active.last_activity());
@@ -419,6 +534,7 @@ impl SandboxManager {
                 {
                     state.active = None;
                     self.set_gauge_from_state(&state);
+                    self.clear_lifecycle_metrics(&active.id);
                     drop(state);
                     self.destroy_slot(active, reason).await;
                     continue;
@@ -428,6 +544,7 @@ impl SandboxManager {
                     Ok(status) if !status.exists => {
                         state.active = None;
                         self.set_gauge_from_state(&state);
+                        self.clear_lifecycle_metrics(&active.id);
                         active.mark_destroyed();
                         self.metrics.record_destroy("absent");
                         info!(
@@ -511,6 +628,7 @@ impl SandboxManager {
             if active.is_destroyed() {
                 state.active = None;
                 self.set_gauge_from_state(&state);
+                self.clear_lifecycle_metrics(&active.id);
                 return Err(ManagerError::SandboxDestroyed);
             }
             let now = Instant::now();
@@ -519,8 +637,11 @@ impl SandboxManager {
             {
                 state.active = None;
                 self.set_gauge_from_state(&state);
+                self.clear_lifecycle_metrics(&active.id);
                 Some((active, reason))
             } else {
+                drop(state);
+                self.update_lifecycle_metrics(&active);
                 return Ok(active);
             }
         };
@@ -543,12 +664,14 @@ impl SandboxManager {
         if matches {
             state.active = None;
             self.set_gauge_from_state(&state);
+            self.clear_lifecycle_metrics(&entry.id);
             entry.mark_destroyed();
         }
         matches
     }
 
     async fn destroy_slot(&self, active: Arc<ActiveSandbox>, reason: &'static str) {
+        self.clear_lifecycle_metrics(&active.id);
         active.mark_destroyed();
         match self.backend.destroy(&active.id).await {
             Ok(deleted) => {
@@ -601,23 +724,28 @@ impl SandboxManager {
         cwd: Option<&str>,
         timeout_secs: Option<u64>,
     ) -> Result<ExecOutput, ManagerError> {
-        if command.trim().is_empty() {
-            return Err(ManagerError::InvalidArgument(
-                "command must not be empty".into(),
-            ));
-        }
-        if command.len() > MAX_COMMAND_BYTES {
-            return Err(ManagerError::InvalidArgument(format!(
-                "command must not exceed {MAX_COMMAND_BYTES} bytes"
-            )));
-        }
-        if command.contains('\0') {
-            return Err(ManagerError::InvalidArgument(
-                "command must not contain NUL bytes".into(),
-            ));
-        }
-        let cwd = validate_cwd(cwd).map_err(|e| ManagerError::InvalidPath(e.to_string()))?;
-        let timeout_secs = match timeout_secs {
+        self.exec_with_options(
+            sandbox_id,
+            command,
+            ExecOptions {
+                cwd: cwd.map(str::to_owned),
+                timeout_secs,
+                env: BTreeMap::new(),
+            },
+        )
+        .await
+    }
+
+    /// `sandbox_exec` with optional env, remembered cwd, and timeout options.
+    pub async fn exec_with_options(
+        &self,
+        sandbox_id: Option<&str>,
+        command: String,
+        options: ExecOptions,
+    ) -> Result<ExecOutput, ManagerError> {
+        validate_command(&command)?;
+        validate_env(&options.env)?;
+        let timeout_secs = match options.timeout_secs {
             Some(0) => {
                 return Err(ManagerError::InvalidArgument(
                     "timeout must be at least 1 second".into(),
@@ -632,17 +760,29 @@ impl SandboxManager {
             Some(value) => value,
             None => self.config.exec_default_timeout.as_secs(),
         };
+        let explicit_cwd = options.cwd.as_deref();
+        if let Some(cwd) = explicit_cwd {
+            resolve_cwd(WORKSPACE_ROOT, Some(cwd))
+                .map_err(|e| ManagerError::InvalidPath(e.to_string()))?;
+        }
 
         let entry = self.resolves_active(sandbox_id).await?;
+        let resolved_cwd = resolve_cwd(&entry.remembered_cwd(), explicit_cwd)
+            .map_err(|e| ManagerError::InvalidPath(e.to_string()))?;
         let guard = entry.begin_op();
         entry.touch();
+        self.update_lifecycle_metrics(&entry);
         let command_preview = preview_command(&command);
         let started = Instant::now();
+        let exec_id = new_id("exec");
+        let full_log_path = format!(".airlock/exec/{exec_id}.log");
         let request = ExecRequest {
             command,
-            cwd,
+            cwd: resolved_cwd.clone(),
             timeout_secs,
             capture_limit_bytes: self.config.max_output_bytes,
+            env: options.env,
+            full_log_path: Some(full_log_path.clone()),
         };
         self.exec_inner(
             &entry,
@@ -651,11 +791,139 @@ impl SandboxManager {
             timeout_secs,
             started,
             guard,
+            explicit_cwd.is_some(),
+            resolved_cwd,
+            full_log_path,
         )
         .await
     }
 
+    /// `sandbox_exec` with `background=true`: start a detached job.
+    pub async fn start_background(
+        &self,
+        sandbox_id: Option<&str>,
+        command: String,
+        cwd: Option<&str>,
+        timeout_secs: Option<u64>,
+        env: BTreeMap<String, String>,
+    ) -> Result<BackgroundExecOutput, ManagerError> {
+        validate_command(&command)?;
+        validate_env(&env)?;
+        let timeout_secs = match timeout_secs {
+            Some(0) => {
+                return Err(ManagerError::InvalidArgument(
+                    "timeout must be at least 1 second".into(),
+                ));
+            }
+            Some(value) if Duration::from_secs(value) > self.config.exec_max_timeout => {
+                return Err(ManagerError::InvalidArgument(format!(
+                    "timeout must not exceed {} seconds",
+                    self.config.exec_max_timeout.as_secs()
+                )));
+            }
+            Some(value) => Some(value),
+            None => None,
+        };
+        if let Some(cwd) = cwd {
+            resolve_cwd(WORKSPACE_ROOT, Some(cwd))
+                .map_err(|e| ManagerError::InvalidPath(e.to_string()))?;
+        }
+
+        let entry = self.resolves_active(sandbox_id).await?;
+        let resolved_cwd = resolve_cwd(&entry.remembered_cwd(), cwd)
+            .map_err(|e| ManagerError::InvalidPath(e.to_string()))?;
+        let _jobs_guard = entry.jobs_lock.lock().await;
+        let _guard = entry.begin_op();
+        entry.touch();
+        self.update_lifecycle_metrics(&entry);
+        let started = Instant::now();
+
+        let existing = tokio::select! {
+            biased;
+            () = entry.cancel.cancelled() => return Err(ManagerError::SandboxDestroyed),
+            result = self.backend.list_jobs(&entry.id) => match result {
+                Ok(jobs) => jobs,
+                Err(error) => return Err(self.handle_operation_backend_error(&entry, error).await),
+            },
+        };
+        let running = existing
+            .iter()
+            .filter(|job| job.status == "running")
+            .count();
+        if running >= self.config.max_jobs {
+            return Err(ManagerError::JobLimit(format!(
+                "background job limit reached ({})",
+                self.config.max_jobs
+            )));
+        }
+
+        let job_id = new_id("job");
+        let log_path = format!("/workspace/.airlock/jobs/{job_id}.log");
+        let started_at = OffsetDateTime::now_utc();
+        let command_preview = status_command_preview(&command);
+        let request = BackgroundRequest {
+            job_id: job_id.clone(),
+            command,
+            cwd: resolved_cwd.clone(),
+            env,
+            timeout_secs,
+            log_path: log_path.clone(),
+            command_preview: command_preview.clone(),
+            started_at,
+        };
+        let result = tokio::select! {
+            biased;
+            () = entry.cancel.cancelled() => return Err(ManagerError::SandboxDestroyed),
+            result = self.backend.start_job(&entry.id, request) => result,
+        };
+        let elapsed = started.elapsed();
+        match result {
+            Ok(start) => {
+                if cwd.is_some() {
+                    entry.set_cwd(resolved_cwd);
+                }
+                self.metrics.record_exec("success", elapsed.as_secs_f64());
+                info!(
+                    event = "sandbox_exec_background",
+                    sandbox_id = %entry.id,
+                    job_id = %job_id,
+                    pid = start.pid,
+                    command_preview = %command_preview,
+                    timeout_seconds = ?timeout_secs,
+                    log_path = %log_path,
+                    "sandbox background job started"
+                );
+                Ok(BackgroundExecOutput {
+                    sandbox_id: entry.id.clone(),
+                    background: true,
+                    job_id,
+                    pid: start.pid,
+                    log_path,
+                    command_preview,
+                    started_at,
+                    timeout_seconds: timeout_secs,
+                })
+            }
+            Err(error) => {
+                let mapped = self.handle_operation_backend_error(&entry, error).await;
+                self.metrics.record_exec("error", elapsed.as_secs_f64());
+                if !matches!(mapped, ManagerError::SandboxDestroyed) {
+                    warn!(
+                        event = "sandbox_exec_background_error",
+                        sandbox_id = %entry.id,
+                        command_preview = %command_preview,
+                        code = mapped.code(),
+                        error = %mapped.public_message(),
+                        "sandbox background job failed to start"
+                    );
+                }
+                Err(mapped)
+            }
+        }
+    }
+
     /// Run a command, mapping backend errors and clearing a dead slot.
+    #[allow(clippy::too_many_arguments)]
     async fn exec_inner(
         &self,
         entry: &Arc<ActiveSandbox>,
@@ -664,6 +932,9 @@ impl SandboxManager {
         timeout_secs: u64,
         started: Instant,
         _guard: InFlightGuard<'_>,
+        explicit_cwd: bool,
+        resolved_cwd: String,
+        full_log_path: String,
     ) -> Result<ExecOutput, ManagerError> {
         let result = tokio::select! {
             biased;
@@ -672,13 +943,26 @@ impl SandboxManager {
         };
         let elapsed = started.elapsed();
         entry.touch();
+        self.update_lifecycle_metrics(entry);
         match result {
             Ok(raw) => {
-                let output = format_exec_output(&raw, self.config.max_output_bytes, timeout_secs);
+                let mut output =
+                    format_exec_output(&raw, self.config.max_output_bytes, timeout_secs);
+                if output.truncated {
+                    output.log_path = Some(full_log_path);
+                }
                 let output = ExecOutput {
                     sandbox_id: entry.id.clone(),
                     ..output
                 };
+                if explicit_cwd && !raw.timed_out {
+                    entry.set_cwd(resolved_cwd);
+                }
+                self.metrics
+                    .record_exec_output(raw.stdout.len() + raw.stderr.len());
+                if output.truncated {
+                    self.metrics.record_exec_truncated();
+                }
                 let outcome = if output.timed_out {
                     "timeout"
                 } else {
@@ -705,6 +989,7 @@ impl SandboxManager {
                     truncated = output.truncated,
                     stdout_bytes = output.stdout_bytes,
                     stderr_bytes = output.stderr_bytes,
+                    log_path = ?output.log_path,
                     "sandbox command completed"
                 );
                 Ok(output)
@@ -792,6 +1077,7 @@ impl SandboxManager {
         let entry = self.resolves_active(sandbox_id).await?;
         let _guard = entry.begin_op();
         entry.touch();
+        self.update_lifecycle_metrics(&entry);
         let size = data.len();
         let result = tokio::select! {
             biased;
@@ -802,6 +1088,7 @@ impl SandboxManager {
             },
         };
         entry.touch();
+        self.update_lifecycle_metrics(&entry);
         match result {
             Ok(()) => {
                 self.metrics.record_file_transfer("upload", "success", size);
@@ -850,24 +1137,70 @@ impl SandboxManager {
         sandbox_id: Option<&str>,
         path: &str,
     ) -> Result<DownloadOutput, ManagerError> {
+        self.download_with_range(sandbox_id, path, None, None).await
+    }
+
+    /// `sandbox_download` with optional byte offset/length slicing.
+    pub async fn download_with_range(
+        &self,
+        sandbox_id: Option<&str>,
+        path: &str,
+        offset: Option<u64>,
+        length: Option<u64>,
+    ) -> Result<DownloadOutput, ManagerError> {
         let path =
             validate_relative_path(path).map_err(|e| ManagerError::InvalidPath(e.to_string()))?;
+        let max = self.config.max_file_bytes;
+        if let Some(length) = length
+            && (length == 0 || length > max as u64)
+        {
+            return Err(ManagerError::InvalidArgument(format!(
+                "length must be between 1 and {max} bytes"
+            )));
+        }
+        let full_download = offset.is_none() && length.is_none();
+        let effective_offset = offset.unwrap_or(0);
         let entry = self.resolves_active(sandbox_id).await?;
         let _guard = entry.begin_op();
         entry.touch();
-        let max = self.config.max_file_bytes;
+        self.update_lifecycle_metrics(&entry);
         let result = tokio::select! {
             biased;
             () = entry.cancel.cancelled() => Err(ManagerError::SandboxDestroyed),
-            result = self.backend.download(&entry.id, &path, max) => match result {
-                Ok(data) => Ok(data),
+            result = self.backend.download_range(&entry.id, &path, effective_offset, length, max) => match result {
+                Ok(range) => Ok(range),
                 Err(error) => Err(self.handle_operation_backend_error(&entry, error).await),
             },
         };
         entry.touch();
         match result {
-            Ok(data) => {
-                let size = data.len();
+            Ok(range) => {
+                if effective_offset > range.total_bytes {
+                    return Err(ManagerError::OutOfRange(format!(
+                        "offset {effective_offset} exceeds file size {}",
+                        range.total_bytes
+                    )));
+                }
+                if full_download && range.total_bytes > max as u64 {
+                    self.metrics
+                        .record_file_transfer("download", "too_large", 0);
+                    return Err(ManagerError::FileTooLarge(format!(
+                        "file is {} bytes; limit is {max} bytes",
+                        range.total_bytes
+                    )));
+                }
+                let total_bytes = range.total_bytes;
+                let mut data = range.data;
+                let allowed = length.map_or(max, |value| usize::try_from(value).unwrap_or(max));
+                if data.len() > allowed {
+                    data.truncate(allowed);
+                }
+                let remaining = total_bytes.saturating_sub(effective_offset);
+                if data.len() as u64 > remaining {
+                    data.truncate(usize::try_from(remaining).unwrap_or(data.len()));
+                }
+                let returned = data.len();
+                let eof = effective_offset.saturating_add(returned as u64) >= total_bytes;
                 let (encoding, content) = match text_download(&data) {
                     Some(text) => ("text", text),
                     None => (
@@ -876,21 +1209,29 @@ impl SandboxManager {
                     ),
                 };
                 self.metrics
-                    .record_file_transfer("download", "success", size);
+                    .record_file_transfer("download", "success", returned);
                 info!(
                     event = "sandbox_download",
                     sandbox_id = %entry.id,
                     path = %path,
-                    size_bytes = size,
+                    size_bytes = returned,
+                    offset = effective_offset,
+                    length = returned,
+                    total_bytes,
+                    eof,
                     encoding,
                     "file downloaded from sandbox"
                 );
                 Ok(DownloadOutput {
                     sandbox_id: entry.id.clone(),
                     path,
-                    size_bytes: size,
+                    size_bytes: returned,
                     encoding: encoding.to_owned(),
                     content,
+                    offset: effective_offset,
+                    length: returned as u64,
+                    total_bytes,
+                    eof,
                 })
             }
             Err(error) => {
@@ -905,6 +1246,7 @@ impl SandboxManager {
                         event = "sandbox_download_error",
                         sandbox_id = %entry.id,
                         path = %path,
+                        offset = effective_offset,
                         code = error.code(),
                         error = %error.public_message(),
                         "sandbox download failed"
@@ -912,6 +1254,134 @@ impl SandboxManager {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// `sandbox_jobs`: list persisted background jobs with derived status.
+    pub async fn jobs(&self, sandbox_id: Option<&str>) -> Result<JobsOutput, ManagerError> {
+        let entry = self.resolves_active(sandbox_id).await?;
+        let _guard = entry.begin_op();
+        entry.touch();
+        self.update_lifecycle_metrics(&entry);
+        let result = tokio::select! {
+            biased;
+            () = entry.cancel.cancelled() => Err(ManagerError::SandboxDestroyed),
+            result = self.backend.list_jobs(&entry.id) => match result {
+                Ok(jobs) => Ok(jobs),
+                Err(error) => Err(self.handle_operation_backend_error(&entry, error).await),
+            },
+        };
+        match result {
+            Ok(mut jobs) => {
+                jobs.sort_by(|a, b| {
+                    a.started_at
+                        .cmp(&b.started_at)
+                        .then_with(|| a.job_id.cmp(&b.job_id))
+                });
+                info!(
+                    event = "sandbox_jobs",
+                    sandbox_id = %entry.id,
+                    count = jobs.len(),
+                    "listed sandbox background jobs"
+                );
+                Ok(JobsOutput {
+                    sandbox_id: entry.id.clone(),
+                    jobs,
+                    max_jobs: self.config.max_jobs,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `sandbox_kill`: terminate a background job's process group.
+    pub async fn kill_job(
+        &self,
+        sandbox_id: Option<&str>,
+        job_id: &str,
+    ) -> Result<KillOutput, ManagerError> {
+        validate_job_id(job_id)?;
+        let entry = self.resolves_active(sandbox_id).await?;
+        let _guard = entry.begin_op();
+        let _jobs_guard = entry.jobs_lock.lock().await;
+        entry.touch();
+        self.update_lifecycle_metrics(&entry);
+        let result = tokio::select! {
+            biased;
+            () = entry.cancel.cancelled() => Err(ManagerError::SandboxDestroyed),
+            result = self.backend.kill_job(&entry.id, job_id) => match result {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => Err(self.handle_operation_backend_error(&entry, error).await),
+            },
+        };
+        match result {
+            Ok(outcome) => {
+                info!(
+                    event = "sandbox_kill",
+                    sandbox_id = %entry.id,
+                    job_id = %outcome.job_id,
+                    status = %outcome.status,
+                    killed = outcome.killed,
+                    exit_code = ?outcome.exit_code,
+                    "sandbox background job kill processed"
+                );
+                Ok(KillOutput {
+                    sandbox_id: entry.id.clone(),
+                    job_id: outcome.job_id,
+                    status: outcome.status,
+                    killed: outcome.killed,
+                    exit_code: outcome.exit_code,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `sandbox_ls`: list a directory under `/workspace`.
+    pub async fn ls(
+        &self,
+        sandbox_id: Option<&str>,
+        path: Option<&str>,
+        long: bool,
+    ) -> Result<LsOutput, ManagerError> {
+        let rel = validate_ls_path(path).map_err(|e| ManagerError::InvalidPath(e.to_string()))?;
+        let entry = self.resolves_active(sandbox_id).await?;
+        let _guard = entry.begin_op();
+        entry.touch();
+        self.update_lifecycle_metrics(&entry);
+        let result = tokio::select! {
+            biased;
+            () = entry.cancel.cancelled() => Err(ManagerError::SandboxDestroyed),
+            result = self.backend.list_dir(&entry.id, rel.as_deref(), long) => match result {
+                Ok(listing) => Ok(listing),
+                Err(error) => Err(self.handle_operation_backend_error(&entry, error).await),
+            },
+        };
+        match result {
+            Ok(mut listing) => {
+                let mut truncated = listing.truncated;
+                if listing.entries.len() > MAX_LS_ENTRIES {
+                    listing.entries.truncate(MAX_LS_ENTRIES);
+                    truncated = true;
+                }
+                let display_path = rel.clone().unwrap_or_else(|| ".".to_owned());
+                info!(
+                    event = "sandbox_ls",
+                    sandbox_id = %entry.id,
+                    path = %display_path,
+                    long,
+                    entries = listing.entries.len(),
+                    truncated,
+                    "listed sandbox directory"
+                );
+                Ok(LsOutput {
+                    sandbox_id: entry.id.clone(),
+                    path: display_path,
+                    entries: listing.entries,
+                    truncated,
+                })
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -958,6 +1428,7 @@ impl SandboxManager {
             return Ok(self.missing_status(Some(active.id.clone())));
         }
 
+        self.update_lifecycle_metrics(&active);
         let now = Instant::now();
         let last_activity = active.last_activity();
         let idle_elapsed = now.saturating_duration_since(last_activity);
@@ -1024,6 +1495,7 @@ impl SandboxManager {
             }
             state.active = None;
             self.set_gauge_from_state(&state);
+            self.clear_lifecycle_metrics(&active.id);
             active
         };
 
@@ -1064,13 +1536,17 @@ impl SandboxManager {
         let expired = {
             let mut state = self.state.lock().await;
             let active = state.active.clone()?;
-            let reason = active.expired_reason(
+            let Some(reason) = active.expired_reason(
                 Instant::now(),
                 self.config.idle_ttl,
                 self.config.max_lifetime,
-            )?;
+            ) else {
+                self.update_lifecycle_metrics(&active);
+                return None;
+            };
             state.active = None;
             self.set_gauge_from_state(&state);
+            self.clear_lifecycle_metrics(&active.id);
             (active, reason)
         };
         let (active, reason) = expired;
@@ -1139,6 +1615,7 @@ impl SandboxManager {
         let Some(active) = active else {
             return;
         };
+        self.clear_lifecycle_metrics(&active.id);
         active.mark_destroyed();
         match tokio::time::timeout(Duration::from_secs(5), self.backend.destroy(&active.id)).await {
             Ok(Ok(deleted)) => {
@@ -1177,6 +1654,88 @@ impl SandboxManager {
     }
 }
 
+fn new_id(prefix: &str) -> String {
+    let simple = Uuid::new_v4().simple().to_string();
+    format!("{prefix}-{}", &simple[..12])
+}
+
+fn validate_command(command: &str) -> Result<(), ManagerError> {
+    if command.trim().is_empty() {
+        return Err(ManagerError::InvalidArgument(
+            "command must not be empty".into(),
+        ));
+    }
+    if command.len() > MAX_COMMAND_BYTES {
+        return Err(ManagerError::InvalidArgument(format!(
+            "command must not exceed {MAX_COMMAND_BYTES} bytes"
+        )));
+    }
+    if command.contains('\0') {
+        return Err(ManagerError::InvalidArgument(
+            "command must not contain NUL bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn validate_env(env: &BTreeMap<String, String>) -> Result<(), ManagerError> {
+    if env.len() > MAX_ENV_VARS {
+        return Err(ManagerError::InvalidArgument(format!(
+            "env must not contain more than {MAX_ENV_VARS} variables"
+        )));
+    }
+    let mut total = 0usize;
+    for (name, value) in env {
+        if !valid_env_name(name) {
+            return Err(ManagerError::InvalidArgument(format!(
+                "env variable name {name:?} must match [A-Za-z_][A-Za-z0-9_]*"
+            )));
+        }
+        if RESERVED_ENV_NAMES.contains(&name.as_str()) {
+            return Err(ManagerError::InvalidArgument(format!(
+                "env variable {name} is reserved and cannot be overridden"
+            )));
+        }
+        if value.contains('\0') {
+            return Err(ManagerError::InvalidArgument(format!(
+                "env variable {name} must not contain NUL bytes"
+            )));
+        }
+        total = total.saturating_add(name.len()).saturating_add(value.len());
+    }
+    if total > MAX_ENV_BYTES {
+        return Err(ManagerError::InvalidArgument(format!(
+            "env must not exceed {MAX_ENV_BYTES} bytes total"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_job_id(job_id: &str) -> Result<(), ManagerError> {
+    if job_id.is_empty()
+        || job_id.len() > 64
+        || !job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ManagerError::InvalidArgument(
+            "job_id must be 1-64 characters of [A-Za-z0-9_-]".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn time_duration(duration: Duration) -> time::Duration {
     time::Duration::try_from(duration).unwrap_or(time::Duration::ZERO)
 }
@@ -1186,6 +1745,7 @@ fn map_backend_error(error: BackendError) -> ManagerError {
         BackendError::NotFound => ManagerError::SandboxNotFound,
         BackendError::NotRunning(phase) => ManagerError::NotRunning(phase),
         BackendError::FileNotFound => ManagerError::FileNotFound,
+        BackendError::JobNotFound => ManagerError::JobNotFound,
         BackendError::PathEscape => {
             ManagerError::InvalidPath("path escapes the workspace or is a symlink".into())
         }
@@ -1274,6 +1834,7 @@ fn format_exec_output(raw: &ExecResult, limit: usize, timeout_secs: u64) -> Exec
         stdout,
         stderr,
         truncated,
+        log_path: None,
     }
 }
 
@@ -1295,6 +1856,7 @@ mod tests {
             exec_max_timeout: Duration::from_secs(600),
             max_output_bytes: 262_144,
             max_file_bytes: 2 * 1024 * 1024,
+            max_jobs: 8,
             limits: ResourceLimits::default(),
         };
         edit(&mut config);
@@ -1884,6 +2446,367 @@ mod tests {
             None,
             "escaping would exceed response budget"
         );
+    }
+
+    #[tokio::test]
+    async fn exec_env_validation_and_passthrough() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager(StdArc::clone(&backend));
+        manager.create(None).await.unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("FOO".to_owned(), "bar baz".to_owned());
+        manager
+            .exec_with_options(
+                None,
+                "env".into(),
+                ExecOptions {
+                    env: env.clone(),
+                    ..ExecOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let request = backend.last_exec().unwrap();
+        assert_eq!(request.env, env);
+
+        for reserved in ["HOME", "TMPDIR", "PATH"] {
+            let mut bad = BTreeMap::new();
+            bad.insert(reserved.to_owned(), "/tmp".to_owned());
+            let error = manager
+                .exec_with_options(
+                    None,
+                    "true".into(),
+                    ExecOptions {
+                        env: bad,
+                        ..ExecOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "INVALID_ARGUMENTS", "{reserved}");
+        }
+
+        let mut bad = BTreeMap::new();
+        bad.insert("1BAD".to_owned(), "x".to_owned());
+        assert_eq!(
+            manager
+                .exec_with_options(
+                    None,
+                    "true".into(),
+                    ExecOptions {
+                        env: bad,
+                        ..ExecOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_ARGUMENTS"
+        );
+
+        let mut bad = BTreeMap::new();
+        bad.insert("BAD".to_owned(), "a\0b".to_owned());
+        assert_eq!(
+            manager
+                .exec_with_options(
+                    None,
+                    "true".into(),
+                    ExecOptions {
+                        env: bad,
+                        ..ExecOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_ARGUMENTS"
+        );
+
+        let mut many = BTreeMap::new();
+        for index in 0..65 {
+            many.insert(format!("VAR_{index}"), "x".to_owned());
+        }
+        assert_eq!(
+            manager
+                .exec_with_options(
+                    None,
+                    "true".into(),
+                    ExecOptions {
+                        env: many,
+                        ..ExecOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_ARGUMENTS"
+        );
+
+        let mut large = BTreeMap::new();
+        large.insert("BIG".to_owned(), "x".repeat(32 * 1024));
+        assert_eq!(
+            manager
+                .exec_with_options(
+                    None,
+                    "true".into(),
+                    ExecOptions {
+                        env: large,
+                        ..ExecOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_ARGUMENTS"
+        );
+    }
+
+    #[tokio::test]
+    async fn remembered_cwd_tracks_successful_explicit_execs() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager(StdArc::clone(&backend));
+        let created = manager.create(None).await.unwrap();
+
+        manager
+            .exec(None, "pwd".into(), Some("work"), None)
+            .await
+            .unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace/work");
+
+        manager.exec(None, "pwd".into(), None, None).await.unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace/work");
+
+        manager
+            .exec(None, "pwd".into(), Some("nested"), None)
+            .await
+            .unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace/work/nested");
+
+        backend.push_exec_result(Err(BackendError::Internal("boom".into())));
+        let error = manager
+            .exec(None, "pwd".into(), Some("other"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "BACKEND_ERROR");
+        manager.exec(None, "pwd".into(), None, None).await.unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace/work/nested");
+
+        manager.destroy(None).await.unwrap();
+        manager.create(None).await.unwrap();
+        manager.exec(None, "pwd".into(), None, None).await.unwrap();
+        assert_eq!(backend.last_exec().unwrap().cwd, "/workspace");
+        assert_ne!(created.sandbox_id, "");
+    }
+
+    #[tokio::test]
+    async fn truncated_exec_returns_downloadable_full_log() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_output_bytes = 10;
+        });
+        backend.push_exec_result(Ok(ExecResult {
+            exit_code: Some(0),
+            stdout: b"0123456789ABCDEF".to_vec(),
+            stderr: b"ERR".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: false,
+            duration: Duration::from_millis(1),
+        }));
+        manager.create(None).await.unwrap();
+        let output = manager.exec(None, "x".into(), None, None).await.unwrap();
+        assert!(output.truncated);
+        let log_path = output.log_path.clone().expect("log_path when truncated");
+        assert!(log_path.starts_with(".airlock/exec/"), "{log_path}");
+        assert_eq!(
+            std::path::Path::new(&log_path)
+                .extension()
+                .and_then(|ext| ext.to_str()),
+            Some("log")
+        );
+        let log = manager.download(None, &log_path).await.unwrap();
+        assert_eq!(log.content, "0123456789ABCDEFERR");
+
+        manager.exec(None, "true".into(), None, None).await.unwrap();
+        let small = manager.exec(None, "x".into(), None, None).await.unwrap();
+        assert!(!small.truncated);
+        assert_eq!(small.log_path, None);
+    }
+
+    #[tokio::test]
+    async fn background_jobs_list_kill_and_limit() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_jobs = 1;
+        });
+        let created = manager.create(None).await.unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("JOB_ENV".to_owned(), "yes".to_owned());
+        let started = manager
+            .start_background(None, "sleep 100".into(), Some("work"), Some(30), env)
+            .await
+            .unwrap();
+        assert!(started.background);
+        assert_eq!(started.sandbox_id, created.sandbox_id);
+        assert!(started.job_id.starts_with("job-"));
+        assert_eq!(
+            started.log_path,
+            format!("/workspace/.airlock/jobs/{}.log", started.job_id)
+        );
+        assert_eq!(started.timeout_seconds, Some(30));
+
+        let jobs = manager.jobs(None).await.unwrap();
+        assert_eq!(jobs.jobs.len(), 1);
+        assert_eq!(jobs.jobs[0].job_id, started.job_id);
+        assert_eq!(jobs.jobs[0].status, "running");
+        assert_eq!(jobs.jobs[0].pid, started.pid);
+        assert_eq!(jobs.jobs[0].timeout_seconds, Some(30));
+
+        let metadata = manager
+            .download(None, &format!(".airlock/jobs/{}.json", started.job_id))
+            .await
+            .unwrap();
+        assert!(metadata.content.contains(&started.job_id));
+
+        let limit = manager
+            .start_background(None, "true".into(), None, None, BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(limit.code(), "JOB_LIMIT");
+
+        let killed = manager.kill_job(None, &started.job_id).await.unwrap();
+        assert!(killed.killed);
+        assert_eq!(killed.status, "killed");
+        let again = manager.kill_job(None, &started.job_id).await.unwrap();
+        assert!(!again.killed);
+        assert_eq!(again.status, "already_exited");
+        let missing = manager.kill_job(None, "job-missing").await.unwrap_err();
+        assert_eq!(missing.code(), "JOB_NOT_FOUND");
+
+        let jobs = manager.jobs(None).await.unwrap();
+        assert_eq!(jobs.jobs[0].status, "exited");
+        // A finished job no longer occupies a concurrent running slot.
+        manager
+            .start_background(None, "true".into(), None, None, BTreeMap::new())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_range_slicing_text_and_binary() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager_with(StdArc::clone(&backend), |config| {
+            config.max_file_bytes = 8;
+        });
+        let created = manager.create(None).await.unwrap();
+        backend.put_file(&created.sandbox_id, "small.txt", b"0123456789");
+
+        let slice = manager
+            .download_with_range(None, "small.txt", Some(2), Some(3))
+            .await
+            .unwrap();
+        assert_eq!(slice.content, "234");
+        assert_eq!(slice.offset, 2);
+        assert_eq!(slice.length, 3);
+        assert_eq!(slice.size_bytes, 3);
+        assert_eq!(slice.total_bytes, 10);
+        assert!(!slice.eof);
+
+        let tail = manager
+            .download_with_range(None, "small.txt", Some(8), None)
+            .await
+            .unwrap();
+        assert_eq!(tail.content, "89");
+        assert!(tail.eof);
+
+        let eof = manager
+            .download_with_range(None, "small.txt", Some(10), None)
+            .await
+            .unwrap();
+        assert_eq!(eof.content, "");
+        assert_eq!(eof.length, 0);
+        assert!(eof.eof);
+
+        let out = manager
+            .download_with_range(None, "small.txt", Some(11), None)
+            .await
+            .unwrap_err();
+        assert_eq!(out.code(), "OUT_OF_RANGE");
+
+        let too_long = manager
+            .download_with_range(None, "small.txt", None, Some(9))
+            .await
+            .unwrap_err();
+        assert_eq!(too_long.code(), "INVALID_ARGUMENTS");
+        let zero = manager
+            .download_with_range(None, "small.txt", None, Some(0))
+            .await
+            .unwrap_err();
+        assert_eq!(zero.code(), "INVALID_ARGUMENTS");
+
+        let full = manager.download(None, "small.txt").await.unwrap_err();
+        assert_eq!(full.code(), "FILE_TOO_LARGE");
+
+        backend.put_file(&created.sandbox_id, "bin.dat", &[0, 1, 2, 3, 4, 5, 6]);
+        let binary = manager
+            .download_with_range(None, "bin.dat", Some(2), Some(3))
+            .await
+            .unwrap();
+        assert_eq!(binary.encoding, "base64");
+        assert_eq!(binary.content, "AgME");
+        assert_eq!(binary.offset, 2);
+        assert_eq!(binary.length, 3);
+        assert_eq!(binary.total_bytes, 7);
+        assert!(!binary.eof);
+    }
+
+    #[tokio::test]
+    async fn ls_lists_directories_and_bounds_entries() {
+        let backend = StdArc::new(FakeBackend::new());
+        let manager = test_manager(StdArc::clone(&backend));
+        let created = manager.create(None).await.unwrap();
+        backend.put_file(&created.sandbox_id, "dir/a.txt", b"abc");
+        backend.put_file(&created.sandbox_id, "dir/sub/b.txt", b"abcd");
+        backend.put_file(&created.sandbox_id, "root.bin", b"x");
+
+        let listing = manager.ls(None, Some("dir"), false).await.unwrap();
+        assert_eq!(listing.path, "dir");
+        assert!(!listing.truncated);
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "sub"]);
+        assert_eq!(listing.entries[0].kind, "file");
+        assert!(listing.entries[0].size.is_none());
+
+        let long = manager.ls(None, Some("dir"), true).await.unwrap();
+        let file = long.entries.iter().find(|e| e.name == "a.txt").unwrap();
+        assert_eq!(file.size, Some(3));
+        assert!(file.mode.is_some());
+        assert!(file.mtime.is_some());
+
+        assert_eq!(
+            manager
+                .ls(None, Some("missing"), false)
+                .await
+                .unwrap_err()
+                .code(),
+            "FILE_NOT_FOUND"
+        );
+        assert_eq!(
+            manager
+                .ls(None, Some("../x"), false)
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_PATH"
+        );
+
+        for index in 0..1005 {
+            backend.put_file(&created.sandbox_id, &format!("many/f{index:04}"), b"x");
+        }
+        let capped = manager.ls(None, Some("many"), false).await.unwrap();
+        assert_eq!(capped.entries.len(), 1000);
+        assert!(capped.truncated);
     }
 
     #[tokio::test]

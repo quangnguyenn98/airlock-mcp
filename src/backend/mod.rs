@@ -10,6 +10,7 @@
 pub mod fake;
 pub mod kubernetes;
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -119,6 +120,13 @@ pub struct ExecRequest {
     /// Per-stream capture limit. The manager applies the combined tool output
     /// limit afterwards.
     pub capture_limit_bytes: usize,
+    /// Additional environment variables for this command only (validated by
+    /// the manager; reserved names are rejected before reaching the backend).
+    pub env: BTreeMap<String, String>,
+    /// Optional workspace-relative path where the backend should persist the
+    /// complete combined stdout+stderr stream. The manager only returns this
+    /// path to the caller when the bounded output was truncated.
+    pub full_log_path: Option<String>,
 }
 
 /// Raw result of an exec call before manager-level output trimming.
@@ -133,6 +141,79 @@ pub struct ExecResult {
     pub duration: Duration,
 }
 
+/// Result of a bounded read used by [`SandboxBackend::download_range`].
+#[derive(Debug, Clone, Default)]
+pub struct DownloadRange {
+    pub data: Vec<u8>,
+    pub total_bytes: u64,
+}
+
+/// Request passed to [`SandboxBackend::start_job`].
+#[derive(Debug, Clone)]
+pub struct BackgroundRequest {
+    pub job_id: String,
+    pub command: String,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    /// `None` means run until the sandbox is destroyed (no short timeout).
+    pub timeout_secs: Option<u64>,
+    pub log_path: String,
+    pub command_preview: String,
+    pub started_at: OffsetDateTime,
+}
+
+/// Result of starting a background job.
+#[derive(Debug, Clone)]
+pub struct BackgroundStart {
+    pub pid: u32,
+}
+
+/// Persisted metadata and current derived status for a background job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub job_id: String,
+    pub pid: u32,
+    /// `running` or `exited`.
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub log_path: String,
+    pub command_preview: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Result of terminating a tracked background job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KillJobResult {
+    pub job_id: String,
+    /// `killed` or `already_exited`.
+    pub status: String,
+    pub killed: bool,
+    pub exit_code: Option<i32>,
+}
+
+/// One directory entry returned by `sandbox_ls`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryEntry {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<String>,
+}
+
+/// Bounded directory listing returned by [`SandboxBackend::list_dir`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DirectoryListing {
+    pub entries: Vec<DirectoryEntry>,
+    pub truncated: bool,
+}
+
 /// Errors returned by a backend. Messages are safe to log; the manager maps
 /// them to sanitized tool errors.
 #[derive(Debug, Error)]
@@ -143,6 +224,8 @@ pub enum BackendError {
     NotRunning(String),
     #[error("file not found")]
     FileNotFound,
+    #[error("job not found")]
+    JobNotFound,
     #[error("path escapes the workspace or is a symlink")]
     PathEscape,
     #[error("file too large")]
@@ -193,6 +276,69 @@ pub trait SandboxBackend: Send + Sync {
         path: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, BackendError>;
+
+    /// Read up to `length` bytes (capped by `max_bytes`) starting at `offset`
+    /// from `path`, returning the returned slice and the total file size.
+    /// Slices are allowed even when the total file is larger than `max_bytes`.
+    async fn download_range(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        max_bytes: usize,
+    ) -> Result<DownloadRange, BackendError> {
+        let data = self.download(sandbox_id, path, max_bytes).await?;
+        let total_bytes = data.len() as u64;
+        let start = usize::try_from(offset.min(total_bytes)).unwrap_or(data.len());
+        let want = length.map_or(max_bytes as u64, |value| value.min(max_bytes as u64));
+        let want = usize::try_from(want).unwrap_or(max_bytes);
+        let end = start.saturating_add(want).min(data.len());
+        Ok(DownloadRange {
+            data: data[start..end].to_vec(),
+            total_bytes,
+        })
+    }
+
+    /// Start a detached background job and persist its metadata under
+    /// `/workspace/.airlock/jobs/`.
+    async fn start_job(
+        &self,
+        _sandbox_id: &str,
+        _request: BackgroundRequest,
+    ) -> Result<BackgroundStart, BackendError> {
+        Err(BackendError::Invalid(
+            "background jobs are not supported by this backend".into(),
+        ))
+    }
+
+    /// List persisted background jobs with derived running/exited status.
+    async fn list_jobs(&self, _sandbox_id: &str) -> Result<Vec<JobInfo>, BackendError> {
+        Err(BackendError::Invalid(
+            "background jobs are not supported by this backend".into(),
+        ))
+    }
+
+    /// Terminate a background job's process group (TERM then KILL).
+    async fn kill_job(
+        &self,
+        _sandbox_id: &str,
+        _job_id: &str,
+    ) -> Result<KillJobResult, BackendError> {
+        Err(BackendError::JobNotFound)
+    }
+
+    /// List a directory under `/workspace` without following symlinks.
+    async fn list_dir(
+        &self,
+        _sandbox_id: &str,
+        _path: Option<&str>,
+        _long: bool,
+    ) -> Result<DirectoryListing, BackendError> {
+        Err(BackendError::Invalid(
+            "directory listing is not supported by this backend".into(),
+        ))
+    }
 
     /// Delete the sandbox and its processes immediately. Idempotent: deleting a
     /// missing sandbox succeeds. Returns `true` if a sandbox was deleted.

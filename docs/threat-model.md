@@ -109,8 +109,25 @@ ephemeral (inside the sandbox Pod).
   helper walks path components with `O_NOFOLLOW` and directory file descriptors
   so symlinks created by sandbox code cannot read or write outside `/workspace`.
 - Command output returned to the model is capped at 256 KiB combined with a
-  truncation marker. Logs contain bounded command previews and metadata, never
-  full output or file contents.
+  truncation marker. When truncated, the full combined output stays inside the
+  sandbox at `/workspace/.airlock/exec/<exec_id>.log` and is returned only as a
+  workspace-relative `log_path` the caller can bound-download. Server logs
+  contain bounded command previews and metadata, never full output or file
+  contents.
+- Per-call `env` for `sandbox_exec` is validated (max 64 vars / 32 KiB total,
+  safe names, no NUL) and cannot override `HOME`, `TMPDIR`, or `PATH`. Values
+  persist only for that invocation (or background job) and stay inside the
+  sandbox. Remembered `cwd` is in-memory server state per sandbox and resets on
+  destroy/expiry/re-adopt; every path is re-validated under `/workspace`.
+- Background jobs write metadata and logs under `/workspace/.airlock/jobs/`
+  inside the sandbox, are capped at `SANDBOX_MCP_MAX_JOBS` concurrent running
+  jobs (default 8, max 64), support optional runtime timeouts, are killed with
+  the Pod, and do not extend idle TTL. Polling `sandbox_jobs` counts as tool
+  activity; `sandbox_kill` terminates the job process group with TERM then KILL.
+- `sandbox_ls` lists at most 1000 entries per call using `O_NOFOLLOW` directory
+  descriptors, rejecting absolute paths, traversal, and symlink escapes.
+  `sandbox_download` slicing bounds each call to `max_file_bytes` and rejects
+  out-of-range offsets while keeping the total-file cap for full downloads.
 
 ### Network
 
@@ -135,7 +152,9 @@ ephemeral (inside the sandbox Pod).
   pause idle expiry but not the max lifetime.
 - `sandbox_exec` timeout default 120 s, max 600 s. Remote commands run under
   GNU `timeout --kill-after=5s`; the host exec stream is dropped if the remote
-  stream hangs. Fresh `bash -lc` shell per call; filesystem persists.
+  stream hangs. Fresh `bash -lc` shell per call; filesystem persists. Background
+  jobs accept the same timeout bound (omitted means run until sandbox destroy),
+  are tracked under the concurrent job cap, and die with the sandbox.
 - Explicit `sandbox_destroy` and graceful shutdown delete the Pod; orphaned
   labeled Pods from a previous server process are removed by the cleanup loop.
 - `sandbox-mcp` itself runs non-root (uid 65532), read-only rootfs, dropped
@@ -166,6 +185,11 @@ ephemeral (inside the sandbox Pod).
   not hardened multi-tenant isolation, has no per-user quotas or per-conversation
   sandbox keying, and scaling the Deployment horizontally can create more than
   one active sandbox.
+- **Background jobs and env values.** Background commands and per-call env
+  values are visible to sandbox processes and survive only inside the sandbox
+  workspace; a detached job can continue consuming sandbox CPU/memory until its
+  optional timeout or sandbox destroy. Treat job output and env values as
+  untrusted sandbox data and avoid passing secrets through `env`.
 - **Token theft.** Anyone who can read the Secret or the client config can run
   code in the sandbox. Rotate the token if exposed and restrict which pods can
   reach `/mcp`.
