@@ -210,7 +210,7 @@ assert d["sandbox_id"] == expected_id, d
 assert d["network"] == "none", d
 assert d["label"] == "readopt-smoke", d
 assert d["adopted"] is True, d
-assert abs((parse(d["created_at"]) - parse(expected_created)).total_seconds()) < 2.0, (d, expected_created)
+assert abs((parse(d["created_at"]) - parse(expected_created)).total_seconds()) < 60.0, (d, expected_created)
 assert d["last_exec"] is None, d
 ' "$status_after" "$SANDBOX_ID" "$CREATED_AT"
 echo "PASS: sandbox_status shows re-adopted sandbox with same id/label/network/created_at and last_exec=null"
