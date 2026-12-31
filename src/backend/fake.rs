@@ -11,14 +11,19 @@ use time::OffsetDateTime;
 
 use super::{
     BackendError, BackendStatus, BackgroundRequest, BackgroundStart, CreateRequest, CreateResult,
-    DirectoryEntry, DirectoryListing, DownloadRange, ExecRequest, ExecResult, JobInfo,
-    KillJobResult, SandboxBackend,
+    DirectoryEntry, DirectoryListing, DownloadRange, ExecRequest, ExecResult, ExistingSandbox,
+    JobInfo, KillJobResult, NetworkMode, SandboxBackend,
 };
 use crate::paths::validate_relative_path;
 
 #[derive(Debug)]
 struct FakeSandbox {
+    pod_name: String,
     created_at: OffsetDateTime,
+    label: Option<String>,
+    network: NetworkMode,
+    phase: String,
+    terminating: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -37,10 +42,15 @@ struct FakeState {
     orphans: HashSet<String>,
     exec_results: VecDeque<Result<ExecResult, BackendError>>,
     create_error: Option<String>,
+    destroy_error: Option<String>,
     create_calls: usize,
     destroy_calls: usize,
     last_exec: Option<ExecRequest>,
     cleanup_calls: usize,
+    list_existing_calls: usize,
+    list_existing_errors: VecDeque<String>,
+    extra_existing: Vec<ExistingSandbox>,
+    deleted_existing: Vec<String>,
 }
 
 /// Scriptable in-memory backend for tests.
@@ -63,6 +73,47 @@ impl FakeBackend {
     /// Make the next create call fail with [`BackendError::Internal`].
     pub fn set_create_error(&self, message: Option<String>) {
         self.state.lock().unwrap().create_error = message;
+    }
+
+    /// Make the next destroy call fail with [`BackendError::Internal`].
+    pub fn set_destroy_error(&self, message: Option<String>) {
+        self.state.lock().unwrap().destroy_error = message;
+    }
+
+    /// Queue a failure for the next `list_existing` call.
+    pub fn push_list_existing_error(&self, message: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .list_existing_errors
+            .push_back(message.to_owned());
+    }
+
+    /// Insert an existing pod as if it survived a previous server process.
+    /// Malformed entries (missing id/creation time) are also listed so tests
+    /// can exercise startup deletion.
+    pub fn add_existing_sandbox(&self, existing: ExistingSandbox) {
+        let mut state = self.state.lock().unwrap();
+        let valid_id = existing
+            .sandbox_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if let (Some(id), Some(created_at)) = (valid_id, existing.created_at) {
+            state.sandboxes.insert(
+                id,
+                FakeSandbox {
+                    pod_name: existing.pod_name,
+                    created_at,
+                    label: existing.label,
+                    network: existing.network,
+                    phase: existing.phase.unwrap_or_else(|| "Running".into()),
+                    terminating: existing.terminating,
+                },
+            );
+        } else {
+            state.extra_existing.push(existing);
+        }
     }
 
     /// Register an orphan pod id that [`Self::cleanup_orphans`] should delete.
@@ -106,6 +157,38 @@ impl FakeBackend {
     #[must_use]
     pub fn create_calls(&self) -> usize {
         self.state.lock().unwrap().create_calls
+    }
+
+    #[must_use]
+    pub fn list_existing_calls(&self) -> usize {
+        self.state.lock().unwrap().list_existing_calls
+    }
+
+    #[must_use]
+    pub fn network(&self, id: &str) -> Option<NetworkMode> {
+        self.state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .get(id)
+            .map(|sandbox| sandbox.network)
+    }
+
+    #[must_use]
+    pub fn deleted_existing_pods(&self) -> Vec<String> {
+        let mut pods = self.state.lock().unwrap().deleted_existing.clone();
+        pods.sort();
+        pods
+    }
+
+    #[must_use]
+    pub fn has_extra_pod(&self, pod_name: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .extra_existing
+            .iter()
+            .any(|pod| pod.pod_name == pod_name)
     }
 
     #[must_use]
@@ -156,14 +239,23 @@ impl SandboxBackend for FakeBackend {
             return Err(BackendError::Invalid("sandbox already exists".into()));
         }
         let created_at = OffsetDateTime::now_utc();
-        state
-            .sandboxes
-            .insert(request.sandbox_id.clone(), FakeSandbox { created_at });
+        let pod_name = format!("sandbox-{}", request.sandbox_id);
+        state.sandboxes.insert(
+            request.sandbox_id.clone(),
+            FakeSandbox {
+                pod_name: pod_name.clone(),
+                created_at,
+                label: request.label,
+                network: request.network,
+                phase: "Running".into(),
+                terminating: false,
+            },
+        );
         state
             .files
             .insert(request.sandbox_id.clone(), HashMap::new());
         Ok(CreateResult {
-            pod_name: format!("sandbox-{}", request.sandbox_id),
+            pod_name,
             sandbox_id: request.sandbox_id,
             created_at,
         })
@@ -174,7 +266,7 @@ impl SandboxBackend for FakeBackend {
         Ok(match state.sandboxes.get(sandbox_id) {
             Some(sandbox) => BackendStatus {
                 exists: true,
-                phase: Some("Running".into()),
+                phase: Some(sandbox.phase.clone()),
                 created_at: Some(sandbox.created_at),
                 message: None,
             },
@@ -477,10 +569,58 @@ impl SandboxBackend for FakeBackend {
     async fn destroy(&self, sandbox_id: &str) -> Result<bool, BackendError> {
         let mut state = self.state.lock().unwrap();
         state.destroy_calls += 1;
+        if let Some(message) = state.destroy_error.take() {
+            return Err(BackendError::Internal(message));
+        }
         let existed = state.sandboxes.remove(sandbox_id).is_some();
         state.files.remove(sandbox_id);
         state.jobs.remove(sandbox_id);
+        state
+            .extra_existing
+            .retain(|pod| pod.sandbox_id.as_deref() != Some(sandbox_id));
         Ok(existed)
+    }
+
+    async fn list_existing(&self) -> Result<Vec<ExistingSandbox>, BackendError> {
+        let mut state = self.state.lock().unwrap();
+        state.list_existing_calls += 1;
+        if let Some(message) = state.list_existing_errors.pop_front() {
+            return Err(BackendError::Internal(message));
+        }
+        let mut pods: Vec<ExistingSandbox> = state
+            .sandboxes
+            .iter()
+            .map(|(id, sandbox)| ExistingSandbox {
+                pod_name: sandbox.pod_name.clone(),
+                sandbox_id: Some(id.clone()),
+                label: sandbox.label.clone(),
+                network: sandbox.network,
+                created_at: Some(sandbox.created_at),
+                phase: Some(sandbox.phase.clone()),
+                terminating: sandbox.terminating,
+            })
+            .collect();
+        pods.extend(state.extra_existing.iter().cloned());
+        Ok(pods)
+    }
+
+    async fn delete_existing(&self, sandbox: &ExistingSandbox) -> Result<bool, BackendError> {
+        let mut state = self.state.lock().unwrap();
+        state.deleted_existing.push(sandbox.pod_name.clone());
+        let before = state.extra_existing.len();
+        state
+            .extra_existing
+            .retain(|pod| pod.pod_name != sandbox.pod_name);
+        let removed_extra = state.extra_existing.len() != before;
+        let removed_sandbox = sandbox
+            .sandbox_id
+            .as_deref()
+            .is_some_and(|id| state.sandboxes.remove(id).is_some());
+        if removed_sandbox && let Some(id) = sandbox.sandbox_id.as_deref() {
+            state.files.remove(id);
+            state.jobs.remove(id);
+        }
+        Ok(removed_extra || removed_sandbox)
     }
 
     async fn cleanup_orphans(
@@ -516,6 +656,7 @@ mod tests {
             .create(CreateRequest {
                 sandbox_id: "sbx-1".into(),
                 label: None,
+                network: NetworkMode::Public,
             })
             .await
             .unwrap();

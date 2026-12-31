@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -30,6 +31,41 @@ pub const SANDBOX_NAME_VALUE: &str = "sandbox-mcp-sandbox";
 pub const LABEL_SANDBOX_ID: &str = "sandbox-mcp.io/sandbox-id";
 /// Annotation key carrying the optional human-supplied label.
 pub const ANNOTATION_USER_LABEL: &str = "sandbox-mcp.io/user-label";
+/// Label key carrying the sandbox network mode (`public` or `none`).
+pub const LABEL_NETWORK: &str = "sandbox-mcp.io/network";
+
+/// Per-sandbox network mode. `Public` allows DNS and public internet egress
+/// (private/metadata ranges stay excluded); `None` blocks all egress,
+/// including DNS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkMode {
+    /// DNS plus public internet egress (default for new sandboxes).
+    #[default]
+    Public,
+    /// No egress at all, including DNS.
+    None,
+}
+
+impl NetworkMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::None => "none",
+        }
+    }
+
+    /// Parse a pod label value. Missing or invalid values default to `public`
+    /// so legacy pods remain usable after a server upgrade.
+    #[must_use]
+    pub fn from_label(value: Option<&str>) -> Self {
+        match value {
+            Some("none") => Self::None,
+            _ => Self::Public,
+        }
+    }
+}
 
 /// Name of the single container inside a sandbox pod.
 pub const CONTAINER_NAME: &str = "sandbox";
@@ -90,6 +126,21 @@ impl Default for ResourceLimits {
 pub struct CreateRequest {
     pub sandbox_id: String,
     pub label: Option<String>,
+    pub network: NetworkMode,
+}
+
+/// One existing managed pod discovered during startup re-adoption.
+#[derive(Debug, Clone)]
+pub struct ExistingSandbox {
+    pub pod_name: String,
+    /// `None` when the pod is missing a usable sandbox-id label (malformed).
+    pub sandbox_id: Option<String>,
+    pub label: Option<String>,
+    pub network: NetworkMode,
+    /// Pod creation timestamp; `None` is treated as malformed.
+    pub created_at: Option<OffsetDateTime>,
+    pub phase: Option<String>,
+    pub terminating: bool,
 }
 
 /// Result of [`SandboxBackend::create`].
@@ -343,6 +394,25 @@ pub trait SandboxBackend: Send + Sync {
     /// Delete the sandbox and its processes immediately. Idempotent: deleting a
     /// missing sandbox succeeds. Returns `true` if a sandbox was deleted.
     async fn destroy(&self, sandbox_id: &str) -> Result<bool, BackendError>;
+
+    /// List managed sandbox pods currently present, for startup re-adoption.
+    /// Backends without persistent resources may return an empty list.
+    async fn list_existing(&self) -> Result<Vec<ExistingSandbox>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    /// Delete an existing managed pod by its backend identity (used for
+    /// malformed pods that have no usable sandbox id). Returns whether a pod
+    /// was deleted.
+    async fn delete_existing(&self, sandbox: &ExistingSandbox) -> Result<bool, BackendError> {
+        match sandbox.sandbox_id.as_deref() {
+            Some(id) if !id.is_empty() => self.destroy(id).await,
+            _ => Err(BackendError::Invalid(format!(
+                "malformed sandbox pod {} has no sandbox id",
+                sandbox.pod_name
+            ))),
+        }
+    }
 
     /// Delete all managed sandboxes except `active_sandbox_id` (crash recovery).
     /// Returns the ids that were deleted.

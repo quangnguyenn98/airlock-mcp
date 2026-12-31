@@ -22,7 +22,15 @@ With ZeroClaw v0.9.1's `transport = "http"` client:
   `404` and the client resets its session and re-initializes.
 - MCP session ids are connection-level, not per conversation, so `sandbox-mcp`
   keeps a single active sandbox slot shared by all sessions; pass `sandbox_id`
-  when you have one and destroy it when the task is done.
+  when you have one and destroy it when the task is done. Across a server
+  restart the client can re-initialize its MCP session and keep using the same
+  `sandbox_id`; `sandbox_status` reports `adopted: true` for a re-adopted
+  sandbox (`last_exec` is null until the next exec).
+- `sandbox_create` accepts `network: "public"` (default; DNS and public
+  internet with private/metadata ranges blocked) or `network: "none"` (no
+  egress at all, including DNS). The mode is immutable for the sandbox
+  lifetime; `sandbox_reset` creates a fresh empty sandbox with the same label
+  and network mode, and `sandbox_extend` explicitly extends the idle TTL.
 - Tool names registered in ZeroClaw are `<server_name>__<tool_name>`, for
   example `sandbox_personal__sandbox_exec` (separator is `__`).
 - The client's `max_response_bytes` caps the response body. Binary
@@ -86,6 +94,8 @@ auto_approve = [
   "sandbox_personal__sandbox_upload",
   "sandbox_personal__sandbox_download",
   "sandbox_personal__sandbox_status",
+  "sandbox_personal__sandbox_extend",
+  "sandbox_personal__sandbox_reset",
   "sandbox_personal__sandbox_destroy",
 ]
 ```
@@ -103,8 +113,11 @@ A full placeholder file is in
   cluster. It is HTTP inside the cluster and relies on NetworkPolicy plus the
   bearer token.
 - Granting `sandbox_exec` auto-approval lets the model run arbitrary commands
-  by design. The sandbox has no credentials or private network access, but it
-  does have public internet access; review your risk profile and agent policy.
+  by design. The sandbox has no credentials or private network access, but the
+  default `network: "public"` mode does have public internet access. Pass
+  `network: "none"` on `sandbox_create` when the task should have no network
+  egress (including DNS). Review your risk profile and agent policy;
+  `sandbox_reset` is destructive and starts an empty workspace.
 - ZeroClaw's own workspace/PVC is never mounted into the sandbox; move files
   explicitly with `sandbox_upload` / `sandbox_download`.
 
@@ -128,4 +141,5 @@ Any MCP Streamable HTTP client that supports custom headers works:
 
 The server name is chosen by the client; the tools are always
 `sandbox_create`, `sandbox_exec`, `sandbox_upload`, `sandbox_download`,
-`sandbox_status`, and `sandbox_destroy`.
+`sandbox_status`, `sandbox_extend`, `sandbox_reset`, `sandbox_destroy`,
+`sandbox_ls`, `sandbox_jobs`, and `sandbox_kill`.

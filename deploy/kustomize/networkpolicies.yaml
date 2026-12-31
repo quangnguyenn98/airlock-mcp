@@ -57,7 +57,7 @@ spec:
         - protocol: TCP
           port: 6443
 ---
-# NetworkPolicy for sandbox pods:
+# NetworkPolicy for sandbox pods with network mode "public":
 #   ingress: none (nothing can connect into a sandbox)
 #   egress:  DNS to CoreDNS plus public internet, excluding cluster-private,
 #            CGNAT, and cloud metadata ranges.
@@ -75,6 +75,7 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: sandbox-mcp-sandbox
+      sandbox-mcp.io/network: public
   policyTypes: ["Ingress", "Egress"]
   ingress: []
   egress:
@@ -102,3 +103,22 @@ spec:
               - 192.168.0.0/16
               # Carrier-grade NAT / shared address space
               - 100.64.0.0/10
+---
+# NetworkPolicy for sandbox pods with network mode "none":
+#   ingress: none
+#   egress:  none at all, including DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-workloads-none
+  namespace: sandbox-workloads
+  labels:
+    app.kubernetes.io/name: sandbox-mcp-sandbox
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sandbox-mcp-sandbox
+      sandbox-mcp.io/network: none
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress: []

@@ -83,7 +83,9 @@ Every Pod in the sandbox namespace must satisfy all of the following
 - CPU, memory, and ephemeral-storage requests/limits are required; a
   `LimitRange` caps them at 2 CPU / 2 GiB / 6 GiB and a `ResourceQuota` limits
   the namespace to 2 Pods and aggregate caps.
-- Required labels identify the sandbox and the managing server.
+- Required labels identify the sandbox and the managing server, and include
+  `sandbox-mcp.io/network` with value `public` or `none` (missing or other
+  values are denied).
 
 The policy matches Pod `CREATE` and `UPDATE` so forbidden fields cannot be
 added after creation; subresources such as `pods/binding`, `pods/status`, and
@@ -131,11 +133,19 @@ ephemeral (inside the sandbox Pod).
 
 ### Network
 
-- Sandbox Pods: **no ingress**; egress only DNS (CoreDNS in `kube-system`) and
-  public IPv4 internet with `169.254.0.0/16` (metadata/link-local),
-  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and `100.64.0.0/10`
-  excluded. Public internet access is intentional (package installs,
-  downloads).
+- Sandbox Pods carry an immutable `sandbox-mcp.io/network` label chosen at
+  create time via `sandbox_create.network` (`public` default, or `none`). The
+  admission policy requires the label to be present and one of those two
+  values; a conflicting create request returns `NETWORK_MISMATCH`.
+- `network: public` Sandbox Pods: **no ingress**; egress only DNS (CoreDNS in
+  `kube-system`) and public IPv4 internet with `169.254.0.0/16`
+  (metadata/link-local), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and
+  `100.64.0.0/10` excluded. Public internet access is intentional (package
+  installs, downloads).
+- `network: none` Sandbox Pods: **no ingress and no egress at all, including
+  DNS**. The `sandbox-workloads-none` NetworkPolicy selects
+  `sandbox-mcp.io/network: none` with empty `ingress` and `egress` rules. Use
+  this mode for untrusted code that should not reach the network.
 - `sandbox-mcp`: ingress only on 8080 from pods labeled
   `sandbox-mcp.io/client: "true"` and on 9090 from the monitoring namespace;
   egress only DNS and the configured Kubernetes API endpoint.
@@ -149,17 +159,42 @@ ephemeral (inside the sandbox Pod).
 - Single active sandbox slot per server instance.
 - Idle TTL (default 30 min) and hard maximum lifetime (default 4 h), with a
   background loop plus a check before every operation. In-flight operations
-  pause idle expiry but not the max lifetime.
+  pause idle expiry but not the max lifetime. `sandbox_extend` explicitly sets
+  the idle deadline to `min(now + ttl_secs, max_lifetime_expires_at)` with
+  `ttl_secs` bounded by `1..=idle_ttl_seconds`; it counts as activity and
+  never extends the hard max lifetime. `sandbox_status` remains read-only.
+- `sandbox_reset` destroys the active sandbox (log reason `reset`) and creates
+  a fresh empty sandbox with the same label and network mode and a new
+  `sandbox_id`. It is wipe-only: `/workspace` is not snapshotted or restored
+  (future work). Destroy/create failures are structured errors; with no active
+  sandbox it returns `NO_ACTIVE_SANDBOX`.
 - `sandbox_exec` timeout default 120 s, max 600 s. Remote commands run under
   GNU `timeout --kill-after=5s`; the host exec stream is dropped if the remote
   stream hangs. Fresh `bash -lc` shell per call; filesystem persists. Background
   jobs accept the same timeout bound (omitted means run until sandbox destroy),
   are tracked under the concurrent job cap, and die with the sandbox.
-- Explicit `sandbox_destroy` and graceful shutdown delete the Pod; orphaned
-  labeled Pods from a previous server process are removed by the cleanup loop.
+- Explicit `sandbox_destroy`, `sandbox_reset`, and graceful shutdown delete the
+  Pod; orphaned labeled Pods that do not match the active slot are removed by
+  the cleanup loop.
+- Startup re-adoption runs before `/readyz` is served. The server lists
+  managed pods (`app.kubernetes.io/managed-by=sandbox-mcp`) in the sandbox
+  namespace and adopts the newest non-terminating Pending/Running pod
+  (single-slot capacity 1), preserving its original `sandbox_id`, user label,
+  and network mode (missing/invalid network label defaults to `public`). Hard
+  max lifetime stays anchored to the pod creation time; idle expiry resets to
+  `now + idle_ttl`; `last_exec` is null and remembered cwd resets until the
+  next exec. Older excess pods, expired pods, malformed labeled pods, and
+  non-Pending/Running pods are deleted as orphans; terminating pods are
+  ignored. Initial list failures retry with short backoff and then fail startup
+  closed (non-zero exit). Background orphan cleanup receives the adopted
+  sandbox id and does not delete it.
 - `sandbox-mcp` itself runs non-root (uid 65532), read-only rootfs, dropped
   capabilities, seccomp `RuntimeDefault`, and a low priority class (`-100`,
   no preemption) applies to sandboxes so they cannot displace production.
+- The sandbox namespace is assumed to be dedicated to this single-replica
+  server: re-adoption treats labeled pending/running pods there as its own and
+  deletes older/excess or malformed labeled pods. Do not share the sandbox
+  namespace with another sandbox-mcp instance.
 
 ## Residual risks and non-goals
 
@@ -169,10 +204,11 @@ ephemeral (inside the sandbox Pod).
 - **Root inside the sandbox is intentional.** It is scoped to the ephemeral
   gVisor container; package managers need it. The sandbox can still attack its
   own container (e.g. remove its own tools) — that only affects the sandbox.
-- **Public egress abuse.** Untrusted code can download arbitrary content, scan
-  or attack public hosts, or exfiltrate data the user gave it (for example files
-  uploaded into the sandbox). Do not upload secrets. Rate-limit or firewall
-  egress at the cluster edge if needed.
+- **Public egress abuse.** `network: public` is the default, so untrusted code
+  can download arbitrary content, scan or attack public hosts, or exfiltrate
+  data the user gave it (for example files uploaded into the sandbox). Do not
+  upload secrets. Request `network: "none"` for offline work, and rate-limit or
+  firewall egress at the cluster edge if needed.
 - **CNI enforcement.** NetworkPolicy correctness depends on the CNI (and on
   `kube-network-policies`/Cilium/etc. enforcing policy for gVisor Pods). Verify
   with `tests/smoke/isolation-egress.sh` on your cluster. IPv6 egress is not
@@ -217,8 +253,11 @@ ephemeral (inside the sandbox Pod).
 2. The `sandbox-mcp` Role stays scoped to the sandbox namespace and does not
    gain `pods/attach`, `create pods` outside it, Secrets, or cluster-wide
    permissions.
-3. The sandbox NetworkPolicy is enforced by the CNI and its private/metadata
-   exclusions are kept. Add IPv6 exclusions if the cluster is dual-stack.
+3. The sandbox NetworkPolicies are enforced by the CNI: `public` selects
+   `sandbox-mcp.io/network: public` with the private/metadata exclusions kept,
+   and `none` selects `sandbox-mcp.io/network: none` with empty ingress and
+   egress. Add IPv6 exclusions to the public policy if the cluster is
+   dual-stack, and keep the admission policy's network-label check in place.
 4. The bearer token Secret is stored securely, rotated when needed, and the
    NetworkPolicy client label is only granted to intended callers.
 5. `sandbox-mcp` runs a single replica with a read-only rootfs and non-root

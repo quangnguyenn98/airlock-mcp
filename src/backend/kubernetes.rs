@@ -20,14 +20,15 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Status};
 use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
 use kube::{Api, Client};
 use serde::Deserialize;
+use time::OffsetDateTime;
 use tracing::{debug, warn};
 
 use super::{
     ANNOTATION_USER_LABEL, BackendError, BackendStatus, BackgroundRequest, BackgroundStart,
     CONTAINER_NAME, CreateRequest, CreateResult, DirectoryListing, DownloadRange, ExecRequest,
-    ExecResult, JobInfo, KillJobResult, LABEL_MANAGED_BY, LABEL_NAME, LABEL_SANDBOX_ID,
-    MANAGED_BY_VALUE, RUNTIME_CLASS, ResourceLimits, SANDBOX_CAPABILITIES, SANDBOX_NAME_VALUE,
-    SandboxBackend,
+    ExecResult, ExistingSandbox, JobInfo, KillJobResult, LABEL_MANAGED_BY, LABEL_NAME,
+    LABEL_NETWORK, LABEL_SANDBOX_ID, MANAGED_BY_VALUE, NetworkMode, RUNTIME_CLASS, ResourceLimits,
+    SANDBOX_CAPABILITIES, SANDBOX_NAME_VALUE, SandboxBackend,
 };
 
 const SANDBOX_CONTAINER_NAME: &str = CONTAINER_NAME;
@@ -451,6 +452,7 @@ pub struct SandboxPodSpec {
     pub priority_class: String,
     pub limits: ResourceLimits,
     pub label: Option<String>,
+    pub network: NetworkMode,
 }
 
 /// Kubernetes backend that runs one gVisor Pod per sandbox.
@@ -809,6 +811,7 @@ impl SandboxBackend for KubernetesGvisorBackend {
             priority_class: self.config.priority_class.clone(),
             limits: self.config.limits.clone(),
             label: request.label,
+            network: request.network,
         });
 
         if let Err(error) = self.api.create(&PostParams::default(), &pod).await {
@@ -1144,6 +1147,23 @@ impl SandboxBackend for KubernetesGvisorBackend {
         self.delete_pod(&name).await
     }
 
+    async fn list_existing(&self) -> Result<Vec<ExistingSandbox>, BackendError> {
+        let selector = format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}");
+        let pods = self
+            .api
+            .list(&ListParams::default().labels(&selector))
+            .await
+            .map_err(map_kube_error)?;
+        Ok(pods.items.iter().map(existing_sandbox_from_pod).collect())
+    }
+
+    async fn delete_existing(&self, sandbox: &ExistingSandbox) -> Result<bool, BackendError> {
+        if sandbox.pod_name.is_empty() {
+            return Err(BackendError::Invalid("existing pod has no name".into()));
+        }
+        self.delete_pod(&sandbox.pod_name).await
+    }
+
     async fn cleanup_orphans(
         &self,
         active_sandbox_id: Option<&str>,
@@ -1194,6 +1214,48 @@ impl SandboxBackend for KubernetesGvisorBackend {
     }
 }
 
+fn timestamp_to_offset(timestamp: &k8s_openapi::jiff::Timestamp) -> Option<OffsetDateTime> {
+    let seconds = timestamp.as_second();
+    let nanos = u32::try_from(timestamp.subsec_nanosecond()).ok()?;
+    OffsetDateTime::from_unix_timestamp(seconds)
+        .ok()?
+        .replace_nanosecond(nanos)
+        .ok()
+}
+
+fn existing_sandbox_from_pod(pod: &Pod) -> ExistingSandbox {
+    let labels = pod.metadata.labels.as_ref();
+    let sandbox_id = labels
+        .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
+        .filter(|id| !id.is_empty())
+        .cloned();
+    let network = NetworkMode::from_label(
+        labels
+            .and_then(|labels| labels.get(LABEL_NETWORK))
+            .map(String::as_str),
+    );
+    ExistingSandbox {
+        pod_name: pod.metadata.name.clone().unwrap_or_default(),
+        sandbox_id,
+        label: pod
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(ANNOTATION_USER_LABEL))
+            .cloned(),
+        network,
+        created_at: pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|timestamp| timestamp.0)
+            .as_ref()
+            .and_then(timestamp_to_offset),
+        phase: pod.status.as_ref().and_then(|status| status.phase.clone()),
+        terminating: pod.metadata.deletion_timestamp.is_some(),
+    }
+}
+
 /// Build the pod spec for one sandbox. This function is pure so unit tests can
 /// assert every security-relevant field without a cluster.
 #[must_use]
@@ -1202,6 +1264,7 @@ pub fn build_sandbox_pod(spec: &SandboxPodSpec) -> Pod {
     labels.insert(LABEL_NAME.to_owned(), SANDBOX_NAME_VALUE.to_owned());
     labels.insert(LABEL_MANAGED_BY.to_owned(), MANAGED_BY_VALUE.to_owned());
     labels.insert(LABEL_SANDBOX_ID.to_owned(), spec.sandbox_id.clone());
+    labels.insert(LABEL_NETWORK.to_owned(), spec.network.as_str().to_owned());
 
     let annotations = spec.label.as_ref().map(|label| {
         let mut map = BTreeMap::new();
@@ -1507,6 +1570,7 @@ mod tests {
             priority_class: "sandbox-workloads-low".into(),
             limits: ResourceLimits::default(),
             label: Some("test label".into()),
+            network: NetworkMode::Public,
         }
     }
 
@@ -1528,6 +1592,10 @@ mod tests {
         assert_eq!(
             labels.get(LABEL_SANDBOX_ID).map(String::as_str),
             Some("sbx-0123456789ab")
+        );
+        assert_eq!(
+            labels.get(LABEL_NETWORK).map(String::as_str),
+            Some("public")
         );
         assert_eq!(
             metadata
@@ -1667,6 +1735,78 @@ mod tests {
                 other => panic!("unexpected volume {other}"),
             }
         }
+    }
+
+    #[test]
+    fn pod_spec_carries_none_network_label() {
+        let mut spec = test_spec();
+        spec.network = NetworkMode::None;
+        let pod = build_sandbox_pod(&spec);
+        let labels = pod.metadata.labels.as_ref().unwrap();
+        assert_eq!(labels.get(LABEL_NETWORK).map(String::as_str), Some("none"));
+    }
+
+    #[test]
+    fn existing_sandbox_parsing_preserves_metadata_and_defaults_network() {
+        let pod = build_sandbox_pod(&test_spec());
+        let existing = existing_sandbox_from_pod(&pod);
+        assert_eq!(existing.pod_name, "sandbox-sbx-0123456789ab");
+        assert_eq!(existing.sandbox_id.as_deref(), Some("sbx-0123456789ab"));
+        assert_eq!(existing.label.as_deref(), Some("test label"));
+        assert_eq!(existing.network, NetworkMode::Public);
+        assert!(!existing.terminating);
+
+        let mut missing_network = pod.clone();
+        missing_network
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .remove(LABEL_NETWORK);
+        assert_eq!(
+            existing_sandbox_from_pod(&missing_network).network,
+            NetworkMode::Public
+        );
+
+        let mut invalid_network = pod.clone();
+        invalid_network
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert(LABEL_NETWORK.into(), "private".into());
+        assert_eq!(
+            existing_sandbox_from_pod(&invalid_network).network,
+            NetworkMode::Public
+        );
+
+        let mut none_network = pod.clone();
+        none_network
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert(LABEL_NETWORK.into(), "none".into());
+        assert_eq!(
+            existing_sandbox_from_pod(&none_network).network,
+            NetworkMode::None
+        );
+
+        let mut malformed = pod.clone();
+        malformed
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .remove(LABEL_SANDBOX_ID);
+        assert!(existing_sandbox_from_pod(&malformed).sandbox_id.is_none());
+
+        let mut terminating = pod;
+        terminating.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::from_second(0).unwrap(),
+            ));
+        assert!(existing_sandbox_from_pod(&terminating).terminating);
     }
 
     #[test]

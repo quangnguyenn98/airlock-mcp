@@ -62,7 +62,8 @@ manifest() {
   local labels_block="  labels:
     app.kubernetes.io/name: sandbox-mcp-sandbox
     app.kubernetes.io/managed-by: sandbox-mcp
-    sandbox-mcp.io/sandbox-id: $SANDBOX_ID"
+    sandbox-mcp.io/sandbox-id: $SANDBOX_ID
+    sandbox-mcp.io/network: public"
   local pod_extra=""
   local container_extra=""
   local privileged_line="        privileged: false"
@@ -140,7 +141,21 @@ manifest() {
     missing-sandbox-id-label)
       labels_block="  labels:
     app.kubernetes.io/name: sandbox-mcp-sandbox
-    app.kubernetes.io/managed-by: sandbox-mcp"
+    app.kubernetes.io/managed-by: sandbox-mcp
+    sandbox-mcp.io/network: public"
+      ;;
+    missing-network-label)
+      labels_block="  labels:
+    app.kubernetes.io/name: sandbox-mcp-sandbox
+    app.kubernetes.io/managed-by: sandbox-mcp
+    sandbox-mcp.io/sandbox-id: $SANDBOX_ID"
+      ;;
+    invalid-network-label)
+      labels_block="  labels:
+    app.kubernetes.io/name: sandbox-mcp-sandbox
+    app.kubernetes.io/managed-by: sandbox-mcp
+    sandbox-mcp.io/sandbox-id: $SANDBOX_ID
+    sandbox-mcp.io/network: private"
       ;;
     missing-service-links)
       enable_links_line=""
@@ -283,6 +298,8 @@ expect_denied automount-true automount-true
 expect_denied wrong-image wrong-image
 expect_denied missing-labels missing-labels
 expect_denied missing-sandbox-id-label missing-sandbox-id-label
+expect_denied missing-network-label missing-network-label
+expect_denied invalid-network-label invalid-network-label
 expect_denied missing-service-links missing-service-links
 expect_denied host-network host-network
 expect_denied privileged-true privileged-true

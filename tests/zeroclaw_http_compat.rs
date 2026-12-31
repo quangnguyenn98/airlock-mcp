@@ -32,7 +32,10 @@ impl Drop for TestServer {
 }
 
 async fn spawn_server() -> TestServer {
-    let backend = Arc::new(FakeBackend::new());
+    spawn_server_with(Arc::new(FakeBackend::new()), false).await
+}
+
+async fn spawn_server_with(backend: Arc<FakeBackend>, adopt: bool) -> TestServer {
     let config = ManagerConfig {
         idle_ttl: Duration::from_mins(30),
         max_lifetime: Duration::from_hours(4),
@@ -46,6 +49,9 @@ async fn spawn_server() -> TestServer {
     };
     let metrics = Arc::new(Metrics::new().unwrap());
     let manager = SandboxManager::new(Arc::clone(&backend) as _, config, Arc::clone(&metrics));
+    if adopt {
+        manager.adopt_existing().await.unwrap();
+    }
     let app = build_router(
         manager,
         BearerToken::new(TOKEN).unwrap(),
@@ -243,6 +249,8 @@ async fn zeroclaw_http_transport_handshake_and_tool_flow() {
             "sandbox_upload",
             "sandbox_download",
             "sandbox_status",
+            "sandbox_extend",
+            "sandbox_reset",
             "sandbox_destroy",
             "sandbox_ls",
             "sandbox_jobs",
@@ -253,6 +261,30 @@ async fn zeroclaw_http_transport_handshake_and_tool_flow() {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
     }
+    let reset_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "sandbox_reset")
+        .unwrap();
+    assert_eq!(reset_tool["annotations"]["destructiveHint"], true);
+    assert_eq!(reset_tool["annotations"]["idempotentHint"], false);
+    let extend_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "sandbox_extend")
+        .unwrap();
+    assert_eq!(extend_tool["annotations"]["destructiveHint"], false);
+    assert_ne!(extend_tool["annotations"]["readOnlyHint"], true);
+    let create_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "sandbox_create")
+        .unwrap();
+    assert_eq!(
+        create_tool["inputSchema"]["$defs"]["NetworkMode"]["oneOf"][0]["const"],
+        "public"
+    );
+    assert_eq!(
+        create_tool["inputSchema"]["$defs"]["NetworkMode"]["oneOf"][1]["const"],
+        "none"
+    );
 
     // 4. create.
     let (is_error, created) = tool_call(
@@ -268,6 +300,7 @@ async fn zeroclaw_http_transport_handshake_and_tool_flow() {
     let sandbox_id = created["sandbox_id"].as_str().unwrap().to_owned();
     assert!(created["created"].as_bool().unwrap());
     assert_eq!(created["label"], "compat");
+    assert_eq!(created["network"], "public");
 
     // create again returns active sandbox.
     let (is_error, existing) =
@@ -275,6 +308,29 @@ async fn zeroclaw_http_transport_handshake_and_tool_flow() {
     assert!(!is_error);
     assert_eq!(existing["created"], false);
     assert_eq!(existing["sandbox_id"], sandbox_id);
+    assert_eq!(existing["network"], "public");
+    let (is_error, mismatch) = tool_call(
+        &client,
+        &url,
+        &session,
+        41,
+        "sandbox_create",
+        json!({"network": "none"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(mismatch["error"]["code"], "NETWORK_MISMATCH");
+    let (is_error, invalid_network) = tool_call(
+        &client,
+        &url,
+        &session,
+        42,
+        "sandbox_create",
+        json!({"network": "private"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(invalid_network["error"]["code"], "INVALID_ARGUMENTS");
 
     // 5. upload base64, exec, download, status.
     let (is_error, uploaded) = tool_call(
@@ -929,6 +985,287 @@ async fn v040_exec_ergonomics_jobs_slicing_ls_and_metrics() {
         tool_call(&client, &url, &session, 33, "sandbox_jobs", json!({})).await;
     assert!(is_error);
     assert_eq!(no_jobs["error"]["code"], "NO_ACTIVE_SANDBOX");
+}
+
+async fn initialize_session(client: &Client, url: &str) -> String {
+    let (status, headers, body) = post(
+        client,
+        url,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "zeroclaw", "version": "0.9.1"}
+            }
+        }),
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = headers
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .expect("Mcp-Session-Id header")
+        .to_owned();
+    let (status, _, body) = post(
+        client,
+        url,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        Some(&session),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    session
+}
+
+#[tokio::test]
+async fn v050_network_reset_and_extend_tools() {
+    let server = spawn_server().await;
+    let client = Client::new();
+    let url = format!("{}/mcp", server.base_url);
+    let session = initialize_session(&client, &url).await;
+
+    let (is_error, created) = tool_call(
+        &client,
+        &url,
+        &session,
+        2,
+        "sandbox_create",
+        json!({"label": "isolated", "network": "none"}),
+    )
+    .await;
+    assert!(!is_error, "{created}");
+    assert_eq!(created["created"], true);
+    assert_eq!(created["label"], "isolated");
+    assert_eq!(created["network"], "none");
+    let sandbox_id = created["sandbox_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        server.backend.network(&sandbox_id),
+        Some(sandbox_mcp::backend::NetworkMode::None)
+    );
+
+    let (is_error, existing) =
+        tool_call(&client, &url, &session, 3, "sandbox_create", json!({})).await;
+    assert!(!is_error);
+    assert_eq!(existing["created"], false);
+    assert_eq!(existing["network"], "none");
+    let (is_error, mismatch) = tool_call(
+        &client,
+        &url,
+        &session,
+        4,
+        "sandbox_create",
+        json!({"network": "public"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(mismatch["error"]["code"], "NETWORK_MISMATCH");
+
+    // Reset with no active sandbox returns NO_ACTIVE_SANDBOX after destroy.
+    let (is_error, extended) = tool_call(
+        &client,
+        &url,
+        &session,
+        5,
+        "sandbox_extend",
+        json!({"ttl_secs": 120}),
+    )
+    .await;
+    assert!(!is_error, "{extended}");
+    assert_eq!(extended["sandbox_id"], sandbox_id);
+    assert_eq!(extended["ttl_seconds"], 120);
+    assert!(extended["idle_expires_at"].as_str().is_some());
+    assert!(extended["max_lifetime_expires_at"].as_str().is_some());
+    let (is_error, default_extended) =
+        tool_call(&client, &url, &session, 6, "sandbox_extend", json!({})).await;
+    assert!(!is_error);
+    assert_eq!(default_extended["ttl_seconds"], 1800);
+    let (is_error, too_large) = tool_call(
+        &client,
+        &url,
+        &session,
+        7,
+        "sandbox_extend",
+        json!({"ttl_secs": 1801}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(too_large["error"]["code"], "INVALID_ARGUMENTS");
+    let (is_error, zero) = tool_call(
+        &client,
+        &url,
+        &session,
+        8,
+        "sandbox_extend",
+        json!({"ttl_secs": 0}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(zero["error"]["code"], "INVALID_ARGUMENTS");
+
+    let (is_error, status_out) =
+        tool_call(&client, &url, &session, 9, "sandbox_status", json!({})).await;
+    assert!(!is_error);
+    assert_eq!(status_out["network"], "none");
+    assert_eq!(status_out["adopted"], false);
+
+    server.backend.put_file(&sandbox_id, "old.txt", b"stale");
+    let (is_error, reset) = tool_call(
+        &client,
+        &url,
+        &session,
+        10,
+        "sandbox_reset",
+        json!({"sandbox_id": sandbox_id}),
+    )
+    .await;
+    assert!(!is_error, "{reset}");
+    assert_eq!(reset["created"], true);
+    assert_eq!(reset["label"], "isolated");
+    assert_eq!(reset["network"], "none");
+    let fresh_id = reset["sandbox_id"].as_str().unwrap().to_owned();
+    assert_ne!(fresh_id, sandbox_id);
+    assert!(!server.backend.has_sandbox(&sandbox_id));
+    assert_eq!(
+        server.backend.network(&fresh_id),
+        Some(sandbox_mcp::backend::NetworkMode::None)
+    );
+    let (is_error, old_status) = tool_call(
+        &client,
+        &url,
+        &session,
+        11,
+        "sandbox_status",
+        json!({"sandbox_id": sandbox_id}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(old_status["exists"], false);
+    let (is_error, missing_file) = tool_call(
+        &client,
+        &url,
+        &session,
+        12,
+        "sandbox_download",
+        json!({"path": "old.txt"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(missing_file["error"]["code"], "FILE_NOT_FOUND");
+
+    let (is_error, destroyed) = tool_call(
+        &client,
+        &url,
+        &session,
+        13,
+        "sandbox_reset",
+        json!({"sandbox_id": "sbx-wrong"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(destroyed["error"]["code"], "SANDBOX_NOT_FOUND");
+    let (is_error, destroyed) =
+        tool_call(&client, &url, &session, 14, "sandbox_destroy", json!({})).await;
+    assert!(!is_error);
+    assert_eq!(destroyed["destroyed"], true);
+    let (is_error, no_reset) =
+        tool_call(&client, &url, &session, 15, "sandbox_reset", json!({})).await;
+    assert!(is_error);
+    assert_eq!(no_reset["error"]["code"], "NO_ACTIVE_SANDBOX");
+}
+
+#[tokio::test]
+async fn v050_readopt_preserves_sandbox_across_server_restart() {
+    let backend = Arc::new(FakeBackend::new());
+    let first = spawn_server_with(Arc::clone(&backend), false).await;
+    let client = Client::new();
+    let first_url = format!("{}/mcp", first.base_url);
+    let first_session = initialize_session(&client, &first_url).await;
+
+    let (is_error, created) = tool_call(
+        &client,
+        &first_url,
+        &first_session,
+        2,
+        "sandbox_create",
+        json!({"label": "persist", "network": "none"}),
+    )
+    .await;
+    assert!(!is_error, "{created}");
+    let sandbox_id = created["sandbox_id"].as_str().unwrap().to_owned();
+    let created_at = created["created_at"].as_str().unwrap().to_owned();
+    let (is_error, _) = tool_call(
+        &client,
+        &first_url,
+        &first_session,
+        3,
+        "sandbox_upload",
+        json!({"path": "marker.txt", "content": "survives"}),
+    )
+    .await;
+    assert!(!is_error);
+    drop(first);
+
+    let second = spawn_server_with(Arc::clone(&backend), true).await;
+    let second_url = format!("{}/mcp", second.base_url);
+    let second_session = initialize_session(&client, &second_url).await;
+    let (is_error, status_out) = tool_call(
+        &client,
+        &second_url,
+        &second_session,
+        4,
+        "sandbox_status",
+        json!({"sandbox_id": sandbox_id}),
+    )
+    .await;
+    assert!(!is_error, "{status_out}");
+    assert_eq!(status_out["exists"], true);
+    assert_eq!(status_out["sandbox_id"], sandbox_id);
+    assert_eq!(status_out["label"], "persist");
+    assert_eq!(status_out["network"], "none");
+    assert_eq!(status_out["adopted"], true);
+    assert_eq!(status_out["created_at"], created_at);
+    assert!(status_out["last_exec"].is_null());
+
+    let (is_error, downloaded) = tool_call(
+        &client,
+        &second_url,
+        &second_session,
+        5,
+        "sandbox_download",
+        json!({"sandbox_id": sandbox_id, "path": "marker.txt"}),
+    )
+    .await;
+    assert!(!is_error, "{downloaded}");
+    assert_eq!(downloaded["content"], "survives");
+    let (is_error, executed) = tool_call(
+        &client,
+        &second_url,
+        &second_session,
+        6,
+        "sandbox_exec",
+        json!({"sandbox_id": sandbox_id, "command": "cat marker.txt"}),
+    )
+    .await;
+    assert!(!is_error, "{executed}");
+    assert_eq!(executed["exit_code"], 0);
+    let (is_error, status_after) = tool_call(
+        &client,
+        &second_url,
+        &second_session,
+        7,
+        "sandbox_status",
+        json!({}),
+    )
+    .await;
+    assert!(!is_error);
+    assert_eq!(status_after["adopted"], true);
+    assert_eq!(status_after["last_exec"]["exit_code"], 0);
 }
 
 #[tokio::test]
