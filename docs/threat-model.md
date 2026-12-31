@@ -215,12 +215,14 @@ ephemeral (inside the sandbox Pod).
   jobs accept the same timeout bound (omitted means run until sandbox destroy),
   are tracked per sandbox under the concurrent job cap, and die with that
   sandbox.
-- Explicit `sandbox_destroy`, `sandbox_reset`, and graceful shutdown delete the
-  selected or all active Pods; orphaned labeled Pods that do not match any
-  active sandbox id are removed by the cleanup loop. Background cleanup and
-  idle/max-lifetime expiry apply per sandbox; `sandbox_mcp_active_sandboxes`
-  reflects the active count and per-sandbox metric labels are added and
-  removed as sandboxes are created, destroyed, or expired.
+- Explicit `sandbox_destroy` and `sandbox_reset` delete the selected Pods;
+  graceful shutdown preserves active Pods so the next server process re-adopts
+  them (each Pod remains bounded by `activeDeadlineSeconds`). Orphaned labeled
+  Pods that do not match any active sandbox id are removed by the cleanup loop.
+  Background cleanup and idle/max-lifetime expiry apply per sandbox;
+  `sandbox_mcp_active_sandboxes` reflects the active count and per-sandbox
+  metric labels are added and removed as sandboxes are created, destroyed, or
+  expired.
 - Startup re-adoption runs before `/readyz` is served. The server lists
   managed pods (`app.kubernetes.io/managed-by=sandbox-mcp`) in the sandbox
   namespace and adopts up to `max_sandboxes` newest non-terminating

@@ -2384,55 +2384,21 @@ impl SandboxManager {
         })
     }
 
-    /// Best-effort cleanup of all active sandboxes during graceful shutdown.
+    /// Preserve active sandboxes during graceful shutdown so the next server
+    /// process can re-adopt them at startup. Explicit `sandbox_destroy` /
+    /// `sandbox_reset`, TTL expiry, and each Pod's `activeDeadlineSeconds`
+    /// still remove sandboxes deterministically.
     pub async fn shutdown(&self) {
-        let actives: Vec<Arc<ActiveSandbox>> = {
-            let mut state = self.state.lock().await;
-            let actives: Vec<Arc<ActiveSandbox>> =
-                std::mem::take(&mut state.active).into_values().collect();
-            self.set_gauge_from_state(&state);
-            actives
+        let ids: Vec<String> = {
+            let state = self.state.lock().await;
+            state.active.keys().cloned().collect()
         };
-        for active in actives {
-            self.clear_lifecycle_metrics(&active.id);
-            active.mark_destroyed();
-            match tokio::time::timeout(Duration::from_secs(5), self.backend.destroy(&active.id))
-                .await
-            {
-                Ok(Ok(deleted)) => {
-                    self.metrics
-                        .record_destroy(if deleted { "destroyed" } else { "absent" });
-                    info!(
-                        event = "sandbox_destroyed",
-                        sandbox_id = %active.id,
-                        reason = "shutdown",
-                        "sandbox destroyed on shutdown"
-                    );
-                }
-                Ok(Err(error)) => {
-                    self.metrics.record_destroy("failed");
-                    self.metrics.record_cleanup_failure("shutdown");
-                    warn!(
-                        event = "sandbox_destroy_failed",
-                        sandbox_id = %active.id,
-                        reason = "shutdown",
-                        error = %error,
-                        "failed to destroy sandbox on shutdown"
-                    );
-                }
-                Err(_) => {
-                    self.metrics.record_destroy("failed");
-                    self.metrics.record_cleanup_failure("shutdown");
-                    warn!(
-                        event = "sandbox_destroy_failed",
-                        sandbox_id = %active.id,
-                        reason = "shutdown",
-                        error = "timeout",
-                        "sandbox destroy timed out on shutdown"
-                    );
-                }
-            }
-        }
+        info!(
+            event = "sandboxes_preserved_on_shutdown",
+            count = ids.len(),
+            sandbox_ids = ?ids,
+            "sandbox-mcp stopped without deleting active sandboxes; startup will re-adopt them"
+        );
     }
 }
 
@@ -3146,14 +3112,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_destroys_active_sandbox() {
+    async fn shutdown_preserves_active_sandbox_for_readopt() {
         let backend = StdArc::new(FakeBackend::new());
         let manager = test_manager(StdArc::clone(&backend));
         let created = manager.create(None, None).await.unwrap();
         manager.shutdown().await;
-        assert!(!backend.has_sandbox(&created.sandbox_id));
-        assert_eq!(backend.destroy_calls(), 1);
-        assert!(!manager.status(None).await.unwrap().exists);
+        assert!(backend.has_sandbox(&created.sandbox_id));
+        assert_eq!(backend.destroy_calls(), 0);
+        assert!(manager.status(None).await.unwrap().exists);
     }
 
     #[tokio::test]
@@ -4343,7 +4309,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_reset_keeps_other_sandboxes_and_shutdown_destroys_all() {
+    async fn multi_reset_keeps_other_sandboxes_and_shutdown_preserves_all() {
         let backend = StdArc::new(FakeBackend::new());
         let manager = test_manager_with(StdArc::clone(&backend), |config| {
             config.max_sandboxes = 2;
@@ -4375,11 +4341,11 @@ mod tests {
         assert!(backend.has_sandbox(&b.sandbox_id));
 
         manager.shutdown().await;
-        assert!(!backend.has_sandbox(&fresh_a.sandbox_id));
-        assert!(!backend.has_sandbox(&b.sandbox_id));
-        assert_eq!(manager.list().await.unwrap().count, 0);
+        assert!(backend.has_sandbox(&fresh_a.sandbox_id));
+        assert!(backend.has_sandbox(&b.sandbox_id));
+        assert_eq!(manager.list().await.unwrap().count, 2);
         let text = manager.metrics().encode().unwrap();
-        assert!(text.contains("sandbox_mcp_active_sandboxes 0"), "{text}");
+        assert!(text.contains("sandbox_mcp_active_sandboxes 2"), "{text}");
     }
 
     #[tokio::test]
