@@ -3,8 +3,11 @@
 # grants to match your deployment. ZeroClaw is not affiliated with sandbox-mcp.
 #
 # The token must match the Secret mounted into sandbox-mcp (key "token" in the
-# sandbox-mcp namespace). Do not commit a real token. Use your secret
-# templating mechanism in place of the placeholder below.
+# sandbox-mcp namespace), or one of the tokens in optional multi-token
+# SANDBOX_MCP_TOKENS/SANDBOX_MCP_TOKENS_FILE config. Do not commit a real token.
+# Use your secret templating mechanism in place of the placeholder below.
+# Authenticated /mcp requests may receive 429 + Retry-After when per-token rate
+# limiting is enabled; back off and retry after that many seconds.
 
 [[mcp.servers]]
 name = "sandbox_personal"

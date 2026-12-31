@@ -13,6 +13,7 @@ use sandbox_mcp::backend::{
 use sandbox_mcp::config::{BackendKind, Config};
 use sandbox_mcp::manager::{ManagerConfig, SandboxManager};
 use sandbox_mcp::metrics::Metrics;
+use sandbox_mcp::rate_limit::RateLimiter;
 use sandbox_mcp::{auth, server};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -38,13 +39,30 @@ async fn run() -> Result<()> {
         .map_err(anyhow::Error::msg)
         .context("invalid configuration")?;
 
-    let token_source = if config.token_file.is_some() {
+    let single_env = env_utf8(&config.token_env)?;
+    let multi_inline = env_utf8("SANDBOX_MCP_TOKENS")?;
+    let tokens = auth::TokenSet::resolve(
+        single_env.as_deref(),
+        config.token_file.as_deref(),
+        multi_inline.as_deref(),
+        config.tokens_file.as_deref(),
+    )
+    .context("bearer token configuration")?;
+    let token_source = if config.tokens_file.is_some() || multi_inline.is_some() {
+        if config.tokens_file.is_some() {
+            "multi_file"
+        } else {
+            "multi_environment"
+        }
+    } else if config.token_file.is_some() {
         "file"
     } else {
         "environment"
     };
-    let token = auth::load_token(&config.token_env, config.token_file.as_deref())
-        .context("bearer token configuration")?;
+    let token_count = tokens.count();
+    let rate_limits = tokens.effective_limits(config.default_rate_limit_per_min);
+    let tokens = Arc::new(tokens);
+    let rate_limiter = Arc::new(RateLimiter::new(&rate_limits));
 
     let metrics = Arc::new(Metrics::new().context("initialize metrics")?);
     let backend: Arc<dyn SandboxBackend> = match config.backend {
@@ -90,9 +108,11 @@ async fn run() -> Result<()> {
         .with_context(|| format!("bind {}", config.metrics_listen))?;
 
     let ready = Arc::new(AtomicBool::new(true));
-    let app = server::build_router(
+    let app = server::build_router_with_auth(
         Arc::clone(&manager),
-        token,
+        tokens,
+        rate_limiter,
+        Arc::clone(&metrics),
         Arc::clone(&ready),
         config.effective_allowed_hosts(),
         config.max_request_bytes,
@@ -129,6 +149,8 @@ async fn run() -> Result<()> {
         backend = ?config.backend,
         sandbox_namespace = %config.sandbox_namespace,
         token_source,
+        token_count,
+        default_rate_limit_per_min = config.default_rate_limit_per_min,
         idle_ttl_seconds = config.idle_ttl_secs,
         max_lifetime_seconds = config.max_lifetime_secs,
         max_output_bytes = config.max_output_bytes,
@@ -164,6 +186,16 @@ async fn run() -> Result<()> {
 
     result.context("HTTP server error")?;
     Ok(())
+}
+
+fn env_utf8(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(auth::TokenError::NonUnicode).context("bearer token configuration")
+        }
+    }
 }
 
 fn init_tracing() {

@@ -8,13 +8,14 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use reqwest::{Client, StatusCode};
-use sandbox_mcp::auth::BearerToken;
+use sandbox_mcp::auth::{BearerToken, TokenSet};
 use sandbox_mcp::backend::{
     ExecResult, ExistingSandbox, NetworkMode, ResourceLimits, fake::FakeBackend,
 };
 use sandbox_mcp::manager::{ManagerConfig, SandboxManager};
 use sandbox_mcp::metrics::Metrics;
-use sandbox_mcp::server::build_router;
+use sandbox_mcp::rate_limit::RateLimiter;
+use sandbox_mcp::server::{build_router_with_auth, metrics_router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -22,14 +23,17 @@ const TOKEN: &str = "integration-test-token-0123456789";
 
 struct TestServer {
     base_url: String,
+    metrics_url: String,
     backend: Arc<FakeBackend>,
     metrics: Arc<Metrics>,
     handle: tokio::task::JoinHandle<()>,
+    metrics_handle: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
         self.handle.abort();
+        self.metrics_handle.abort();
     }
 }
 
@@ -45,6 +49,18 @@ async fn spawn_server_with_config(
     backend: Arc<FakeBackend>,
     adopt: bool,
     max_sandboxes: usize,
+) -> TestServer {
+    let tokens = TokenSet::single(BearerToken::new(TOKEN).unwrap());
+    let limits = tokens.effective_limits(0);
+    spawn_server_with_auth(backend, adopt, max_sandboxes, tokens, &limits).await
+}
+
+async fn spawn_server_with_auth(
+    backend: Arc<FakeBackend>,
+    adopt: bool,
+    max_sandboxes: usize,
+    tokens: TokenSet,
+    rate_limits: &[u32],
 ) -> TestServer {
     let config = ManagerConfig {
         idle_ttl: Duration::from_mins(30),
@@ -63,9 +79,11 @@ async fn spawn_server_with_config(
     if adopt {
         manager.adopt_existing().await.unwrap();
     }
-    let app = build_router(
+    let app = build_router_with_auth(
         manager,
-        BearerToken::new(TOKEN).unwrap(),
+        Arc::new(tokens),
+        Arc::new(RateLimiter::new(rate_limits)),
+        Arc::clone(&metrics),
         Arc::new(AtomicBool::new(true)),
         vec!["localhost".into(), "127.0.0.1".into()],
         8 * 1024 * 1024,
@@ -75,11 +93,19 @@ async fn spawn_server_with_config(
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
+    let metrics_app = metrics_router(Arc::clone(&metrics));
+    let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_addr = metrics_listener.local_addr().unwrap();
+    let metrics_handle = tokio::spawn(async move {
+        let _ = axum::serve(metrics_listener, metrics_app).await;
+    });
     TestServer {
         base_url: format!("http://{addr}"),
+        metrics_url: format!("http://{metrics_addr}/metrics"),
         backend,
         metrics,
         handle,
+        metrics_handle,
     }
 }
 
@@ -1818,4 +1844,381 @@ async fn v060_multi_sandbox_readopt_adopts_newest_up_to_capacity() {
         (max_expires - expected_max).abs() < time::Duration::seconds(5),
         "max lifetime anchored to pod creation"
     );
+}
+
+#[tokio::test]
+async fn v070_single_token_default_identity_and_disabled_rate_limit_compat() {
+    let server = spawn_server().await;
+    let client = Client::new();
+    let url = format!("{}/mcp", server.base_url);
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "zeroclaw", "version": "0.9.1"}
+        }
+    });
+
+    let health = client
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // Missing and wrong tokens return the same generic 401.
+    let (missing_status, missing_headers, missing_body) =
+        post(&client, &url, &initialize, None, None).await;
+    let (wrong_status, wrong_headers, wrong_body) = post(
+        &client,
+        &url,
+        &initialize,
+        None,
+        Some("wrong-token-value-1234"),
+    )
+    .await;
+    assert_eq!(missing_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(missing_body, "");
+    assert_eq!(wrong_body, "");
+    assert_eq!(
+        missing_headers.get("www-authenticate"),
+        wrong_headers.get("www-authenticate")
+    );
+
+    // Legacy single-token configuration is unchanged and unlimited by default.
+    let session = initialize_session(&client, &url).await;
+    for id in 2..7 {
+        let (status, _, body) = post(
+            &client,
+            &url,
+            &json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}),
+            Some(&session),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let metrics_text = server.metrics.encode().unwrap();
+    assert!(
+        metrics_text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"success\",token_id=\"default\"} 7"
+        ),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"failure\",token_id=\"unknown\"} 2"
+        ),
+        "{metrics_text}"
+    );
+    assert!(!metrics_text.contains("sandbox_mcp_rate_limited_total"));
+    assert!(!metrics_text.contains(TOKEN), "{metrics_text}");
+}
+
+#[tokio::test]
+async fn v070_multi_token_auth_two_labeled_tokens_and_audit_identities() {
+    const ZEROCLAW_TOKEN: &str = "multi-token-zeroclaw-0123456789";
+    const OTHER_TOKEN: &str = "multi-token-other-0123456789";
+    let tokens_json = json!([
+        {"id": "zeroclaw", "token": ZEROCLAW_TOKEN, "rate_limit_per_min": 0},
+        {"id": "other", "token": OTHER_TOKEN, "rate_limit_per_min": 0}
+    ])
+    .to_string();
+    let tokens = TokenSet::parse_json(&tokens_json).unwrap();
+    let limits = tokens.effective_limits(5);
+    assert_eq!(limits, vec![0, 0]);
+    let server =
+        spawn_server_with_auth(Arc::new(FakeBackend::new()), false, 1, tokens, &limits).await;
+    let client = Client::new();
+    let url = format!("{}/mcp", server.base_url);
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "zeroclaw", "version": "0.9.1"}
+        }
+    });
+
+    let (status, _, body) = post(&client, &url, &initialize, None, Some(ZEROCLAW_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, headers, body) = post(&client, &url, &initialize, None, Some(OTHER_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other_session = headers
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .expect("Mcp-Session-Id header")
+        .to_owned();
+    let (status, _, body) = post(
+        &client,
+        &url,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        Some(&other_session),
+        Some(OTHER_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, headers, body) = post(
+        &client,
+        &url,
+        &initialize,
+        None,
+        Some("wrong-token-value-1234"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.contains_key("www-authenticate"));
+    assert_eq!(body, "");
+    let (status, _, body) = post(&client, &url, &initialize, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, "");
+
+    let metrics_text = server.metrics.encode().unwrap();
+    assert!(
+        metrics_text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"success\",token_id=\"zeroclaw\"} 1"
+        ),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text
+            .contains("sandbox_mcp_auth_requests_total{outcome=\"success\",token_id=\"other\"} 2"),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"failure\",token_id=\"unknown\"} 2"
+        ),
+        "{metrics_text}"
+    );
+    assert!(!metrics_text.contains("sandbox_mcp_rate_limited_total"));
+    assert!(!metrics_text.contains(ZEROCLAW_TOKEN), "{metrics_text}");
+    assert!(!metrics_text.contains(OTHER_TOKEN), "{metrics_text}");
+}
+
+#[tokio::test]
+async fn v070_rate_limit_overrides_429_json_headers_and_non_mcp_exemption() {
+    const UNLIMITED_TOKEN: &str = "rate-unlimited-0123456789";
+    const BURST_TOKEN: &str = "rate-burst-0123456789";
+    const GLOBAL_TOKEN: &str = "rate-global-0123456789";
+    let tokens_json = json!([
+        {"id": "unlimited", "token": UNLIMITED_TOKEN, "rate_limit_per_min": 0},
+        {"id": "burst", "token": BURST_TOKEN, "rate_limit_per_min": 2},
+        {"id": "global", "token": GLOBAL_TOKEN}
+    ])
+    .to_string();
+    let tokens = TokenSet::parse_json(&tokens_json).unwrap();
+    // Global default 1: unlimited overrides to 0, burst overrides to 2,
+    // global has no override and therefore uses the default of 1.
+    let limits = tokens.effective_limits(1);
+    assert_eq!(limits, vec![0, 2, 1]);
+    let server =
+        spawn_server_with_auth(Arc::new(FakeBackend::new()), false, 1, tokens, &limits).await;
+    let client = Client::new();
+    let url = format!("{}/mcp", server.base_url);
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "zeroclaw", "version": "0.9.1"}
+        }
+    });
+
+    // Unauthenticated 401s never consume a token bucket.
+    for _ in 0..4 {
+        let (status, _, _) = post(&client, &url, &initialize, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = post(
+            &client,
+            &url,
+            &initialize,
+            None,
+            Some("wrong-token-value-1234"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // Per-token 0 override disables limiting even though the global default is 1.
+    let (status, headers, body) =
+        post(&client, &url, &initialize, None, Some(UNLIMITED_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let unlimited_session = headers
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .expect("Mcp-Session-Id header")
+        .to_owned();
+    for id in 2..5 {
+        let (status, _, body) = post(
+            &client,
+            &url,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+            Some(&unlimited_session),
+            Some(UNLIMITED_TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "request {id}: {body}");
+    }
+
+    // Per-token override 2 allows its burst, then the third authenticated
+    // request is rejected before the MCP handler runs.
+    let (status, headers, body) = post(&client, &url, &initialize, None, Some(BURST_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let burst_session = headers
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .expect("Mcp-Session-Id header")
+        .to_owned();
+    let (status, _, body) = post(
+        &client,
+        &url,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        Some(&burst_session),
+        Some(BURST_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, headers, body) = post(
+        &client,
+        &url,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "sandbox_create", "arguments": {}}
+        }),
+        Some(&burst_session),
+        Some(BURST_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(
+        server.backend.create_calls(),
+        0,
+        "handler must not run on 429"
+    );
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "{content_type}"
+    );
+    let retry_after: u64 = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .expect("Retry-After header")
+        .parse()
+        .expect("integer Retry-After");
+    assert!(retry_after >= 1);
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "RATE_LIMITED");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+    assert_eq!(server.backend.create_calls(), 0);
+
+    // Omitted per-token rate limit uses the global default of 1.
+    let (status, _, body) = post(&client, &url, &initialize, None, Some(GLOBAL_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, headers, body) = post(
+        &client,
+        &url,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        None,
+        Some(GLOBAL_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(
+        headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|seconds| seconds >= 1)
+    );
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "RATE_LIMITED");
+
+    // Health, readiness, and metrics are never rate-limited.
+    for _ in 0..10 {
+        let health = client
+            .get(format!("{}/healthz", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let ready = client
+            .get(format!("{}/readyz", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+    }
+    for _ in 0..3 {
+        let metrics_response = client.get(&server.metrics_url).send().await.unwrap();
+        assert_eq!(metrics_response.status(), StatusCode::OK);
+    }
+
+    // A different allowed identity still proceeds normally after the 429s,
+    // and its request reaches the MCP handler.
+    let (status, _, body) = post(
+        &client,
+        &url,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "sandbox_create", "arguments": {}}
+        }),
+        Some(&unlimited_session),
+        Some(UNLIMITED_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(server.backend.create_calls(), 1);
+
+    let metrics_text = server.metrics.encode().unwrap();
+    assert!(
+        metrics_text.contains("sandbox_mcp_rate_limited_total{token_id=\"burst\"} 1"),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("sandbox_mcp_rate_limited_total{token_id=\"global\"} 1"),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"success\",token_id=\"unlimited\"} 5"
+        ),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text
+            .contains("sandbox_mcp_auth_requests_total{outcome=\"success\",token_id=\"burst\"} 3"),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"failure\",token_id=\"unknown\"} 8"
+        ),
+        "{metrics_text}"
+    );
+    assert!(!metrics_text.contains(UNLIMITED_TOKEN), "{metrics_text}");
+    assert!(!metrics_text.contains(BURST_TOKEN), "{metrics_text}");
+    assert!(!metrics_text.contains(GLOBAL_TOKEN), "{metrics_text}");
 }

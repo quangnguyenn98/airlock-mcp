@@ -13,8 +13,9 @@ the v1 Kubernetes gVisor backend.
 3. **Other workloads and private networks**: cluster Services, Pod IPs, private
    LAN/VPC ranges, and cloud instance metadata (for example
    `169.254.169.254`).
-4. **`sandbox-mcp` bearer token and audit trail**: the shared token guarding
-   `/mcp`, and structured logs/metrics.
+4. **`sandbox-mcp` bearer token(s) and audit trail**: the single or
+   multi-token bearer identities guarding `/mcp`, per-token rate limits, and
+   structured logs/metrics.
 5. **Cluster availability**: CPU, memory, disk, and scheduling capacity.
 
 ## Actors and trust boundaries
@@ -23,7 +24,7 @@ the v1 Kubernetes gVisor backend.
   from the internet/uploaded into the sandbox. Prompt injection can cause the
   model to run arbitrary commands and try to read credentials or reach internal
   services. Treat the sandbox contents as attacker-controlled.
-- **MCP client**: trusted to hold the bearer token and call the tool surface.
+- **MCP client**: trusted to hold a configured bearer token and call the tool surface.
   NetworkPolicy limits `/mcp` ingress to pods labeled
   `sandbox-mcp.io/client: "true"` (plus metrics scraping from the monitoring
   namespace).
@@ -151,10 +152,26 @@ ephemeral (inside the sandbox Pod).
 - `sandbox-mcp`: ingress only on 8080 from pods labeled
   `sandbox-mcp.io/client: "true"` and on 9090 from the monitoring namespace;
   egress only DNS and the configured Kubernetes API endpoint.
-- The bearer token is required on every `/mcp` request and compared in
-  constant time over SHA-256 digests. Missing/invalid tokens get `401`; token
-  values are never logged. The server fails closed if no valid token is
-  configured.
+- A bearer token is required on every `/mcp` request and compared in constant
+  time over SHA-256 digests against every configured token without early exit
+  on match. Missing/invalid tokens get a generic `401`; token values and
+  `Authorization` headers are never logged. The server fails closed on missing,
+  invalid, duplicate, oversized, or mutually exclusive single/multi-token
+  configuration. Legacy single-token config is the implicit identity `default`;
+  multi-token JSON assigns validated unique ids (`default` reserved) and
+  optional per-token rate limits. Token config is read once at startup, so
+  rotation requires a restart. Audit logs and metrics carry `token_id`, never
+  token values; HTTP/auth logs are the per-request identity record (tool-call
+  manager logs do not carry `token_id`).
+- Optional per-token token-bucket rate limiting applies after successful auth
+  to authenticated `/mcp` requests only (`/healthz`, `/readyz`, and `/metrics`
+  are exempt; 401s consume no tokens). Buckets are in memory per replica with
+  capacity equal to the per-minute limit and continuous refill at `limit / 60`
+  per second; state resets on restart. Limited requests return `429` with
+  `Retry-After` (`>= 1` second) and structured JSON `RATE_LIMITED` before the
+  MCP handler runs. This bounds per-token request bursts but is not a global
+  DoS defense (for example unauthenticated request floods are handled at
+  NetworkPolicy/ingress/cluster level).
 
 ### Lifecycle and resource bounds
 
@@ -247,21 +264,27 @@ ephemeral (inside the sandbox Pod).
 - **Node sysctl tradeoff.** On Talos, the gVisor extension requires relaxing
   `user.max_user_namespaces` from the KSPP default `0` to a non-zero value (see
   `docs/talos-gvisor.md`). This weakens one host hardening default.
-- **Single-operator design.** One shared bearer token, an in-memory active
-  sandbox map bounded by `max_sandboxes` (default 1), and a single replica are
-  intentional simplifications. Raising `max_sandboxes` increases concurrency
-  and resource exposure up to the configured limit but does not add per-user
-  quotas, per-conversation sandbox keying, or multi-tenant isolation, and
-  scaling the Deployment horizontally can create more active sandboxes than
-  configured.
+- **Single-operator design.** By default one shared bearer token (implicit id
+  `default`), an in-memory active sandbox map bounded by `max_sandboxes`
+  (default 1), and a single replica are intentional simplifications. Optional
+  multi-token identities and per-token rate limits label callers and bound
+  request bursts, but they do not isolate sandboxes per token or add
+  per-conversation sandbox keying, per-user quotas, or multi-tenant isolation.
+  Rate-limit state is per process and resets on restart. Raising
+  `max_sandboxes` increases concurrency and resource exposure up to the
+  configured limit, and scaling the Deployment horizontally can create more
+  active sandboxes than configured and gives each replica its own rate-limit
+  buckets.
 - **Background jobs and env values.** Background commands and per-call env
   values are visible to sandbox processes and survive only inside the sandbox
   workspace; a detached job can continue consuming sandbox CPU/memory until its
   optional timeout or sandbox destroy. Treat job output and env values as
   untrusted sandbox data and avoid passing secrets through `env`.
-- **Token theft.** Anyone who can read the Secret or the client config can run
-  code in the sandbox. Rotate the token if exposed and restrict which pods can
-  reach `/mcp`.
+- **Token theft.** Anyone who can read a token Secret or the client config can
+  run code in the sandbox with that token's identity and rate limit. Prefer
+  per-client multi-token identities where possible, rotate exposed tokens by
+  updating the Secret/env/config and restarting the pod, and restrict which
+  pods can reach `/mcp`.
 - **Admission policy config coupling.** The allowed sandbox image comes from the
   `sandbox-mcp-config` ConfigMap. Anyone who can edit that ConfigMap in the
   control namespace can change the allowed image; protect that namespace's
@@ -291,8 +314,9 @@ ephemeral (inside the sandbox Pod).
    and `none` selects `sandbox-mcp.io/network: none` with empty ingress and
    egress. Add IPv6 exclusions to the public policy if the cluster is
    dual-stack, and keep the admission policy's network-label check in place.
-4. The bearer token Secret is stored securely, rotated when needed, and the
-   NetworkPolicy client label is only granted to intended callers.
+4. Bearer token Secret(s) or multi-token config are stored securely, read once
+   at startup, and rotated by updating config and restarting the Deployment;
+   the NetworkPolicy client label is only granted to intended callers.
 5. `sandbox-mcp` runs a single replica with a read-only rootfs and non-root
    identity; do not grant it additional privileges or mount secrets beyond the
-   token.
+   token configuration. Rate-limit settings are per replica/process only.

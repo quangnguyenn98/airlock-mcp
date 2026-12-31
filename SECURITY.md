@@ -28,7 +28,8 @@ pre-1.0 phase.
 
 In scope:
 
-- Authentication bypass or token disclosure in `sandbox-mcp`.
+- Authentication bypass, token disclosure, or auth/rate-limit audit identity
+  confusion in `sandbox-mcp` (single and multi-token modes).
 - Sandbox escapes from the gVisor sandbox Pod to the host, cluster, or
   `sandbox-mcp` Pod, including path/symlink escapes in upload/download and
   capability/volume/network misconfigurations in the generated Pod spec or
@@ -60,5 +61,12 @@ See [docs/threat-model.md](docs/threat-model.md) for the detailed model.
   the ephemeral gVisor container.
 - Admission fails closed without `runtimeClassName: gvisor`; `runc` is never an
   accepted fallback.
+- Bearer tokens are compared in constant time against every configured token;
+  missing/invalid tokens get a generic `401`; token values and `Authorization`
+  headers are never logged. Optional multi-token identities carry a `token_id`
+  into logs/metrics and can have per-token rate limits (`429` with
+  `Retry-After` and JSON `RATE_LIMITED`). Config is read once at startup, so
+  token rotation requires a pod restart; rate-limit buckets are in-memory per
+  replica and reset on restart.
 - This is a single-operator design, not a hardened multi-tenant sandbox
   service.

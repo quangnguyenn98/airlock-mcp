@@ -1,27 +1,53 @@
-//! Bearer-token loading and constant-time verification.
+//! Bearer-token loading, constant-time verification, and authentication
+//! middleware.
 //!
 //! Token values are never logged. Verification hashes both sides with SHA-256
 //! and compares the digests with `subtle::ConstantTimeEq`, so neither content
-//! nor length leaks through comparison timing.
+//! nor length leaks through comparison timing. Multi-token lookup compares the
+//! presented token against every configured candidate without stopping on the
+//! first match.
+//!
+//! The legacy single-token configuration (`SANDBOX_MCP_TOKEN` or
+//! `SANDBOX_MCP_TOKEN_FILE`) is an implicit token with id `default`. The
+//! optional multi-token configuration (`SANDBOX_MCP_TOKENS` JSON or
+//! `SANDBOX_MCP_TOKENS_FILE`) is mutually exclusive with it.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::{
+    Json,
     body::Body,
     extract::{Request, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use serde::Deserialize;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use tracing::warn;
+use tracing::{info, warn};
+
+use crate::metrics::Metrics;
+use crate::rate_limit::{RateLimitDecision, RateLimiter};
 
 /// Minimum accepted token length in bytes.
 pub const MIN_TOKEN_LEN: usize = 16;
 /// Maximum accepted token length in bytes.
 pub const MAX_TOKEN_LEN: usize = 4096;
+/// Maximum number of tokens accepted in the multi-token configuration.
+pub const MAX_TOKENS: usize = 64;
+/// Maximum accepted multi-token JSON configuration size in bytes.
+pub const MAX_TOKENS_CONFIG_BYTES: usize = 512 * 1024;
+/// Maximum accepted per-token or default rate limit (requests per minute).
+pub const MAX_RATE_LIMIT_PER_MIN: u32 = 1_000_000;
+/// Implicit identity id for the legacy single-token configuration.
+pub const DEFAULT_TOKEN_ID: &str = "default";
+/// Metric label used for authentication failures (no configured token id).
+pub const UNKNOWN_TOKEN_ID: &str = "unknown";
 
 /// A verified bearer token, stored only as a SHA-256 digest.
 #[derive(Clone)]
@@ -35,21 +61,43 @@ impl std::fmt::Debug for BearerToken {
     }
 }
 
-/// Token loading error. Messages never contain token material.
+/// Token loading and validation error. Messages never contain token material.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TokenError {
     #[error("bearer token is not configured: set the token environment variable or --token-file")]
     Missing,
     #[error("both token environment variable and token file are set; configure exactly one")]
     Ambiguous,
+    #[error("both SANDBOX_MCP_TOKENS and SANDBOX_MCP_TOKENS_FILE are set; configure exactly one")]
+    AmbiguousTokens,
+    #[error("both single-token and multi-token configuration are set; configure exactly one mode")]
+    AmbiguousTokenModes,
     #[error("token file could not be read: {0}")]
     ReadFile(String),
     #[error("token file is not a regular file")]
     NotRegularFile,
-    #[error("bearer token must be at least {MIN_TOKEN_LEN} and at most {MAX_TOKEN_LEN} bytes")]
+    #[error("token configuration is not valid UTF-8")]
+    NonUnicode,
+    #[error("multi-token configuration exceeds {MAX_TOKENS_CONFIG_BYTES} bytes")]
+    ConfigTooLarge,
+    #[error("token must be at least {MIN_TOKEN_LEN} and at most {MAX_TOKEN_LEN} bytes")]
     Length,
-    #[error("bearer token must not contain whitespace or control characters")]
+    #[error("token must not contain whitespace or control characters")]
     InvalidCharacters,
+    #[error("token configuration is not valid JSON: {0}")]
+    InvalidJson(String),
+    #[error("token list must not be empty")]
+    EmptyTokenList,
+    #[error("too many tokens: {0} (maximum {MAX_TOKENS})")]
+    TooManyTokens(usize),
+    #[error("token id must match [a-z0-9][a-z0-9_-]{{0,31}}")]
+    InvalidTokenId,
+    #[error("token id {0:?} is reserved for the single-token configuration")]
+    ReservedTokenId(String),
+    #[error("duplicate token id {0:?}")]
+    DuplicateTokenId(String),
+    #[error("rate_limit_per_min must not exceed {MAX_RATE_LIMIT_PER_MIN}")]
+    RateLimitTooHigh,
 }
 
 impl BearerToken {
@@ -76,6 +124,224 @@ impl BearerToken {
     }
 }
 
+/// One configured token identity. Debug output never includes token material
+/// or digests.
+#[derive(Clone)]
+pub struct TokenIdentity {
+    id: String,
+    token: BearerToken,
+    rate_limit_per_min: Option<u32>,
+}
+
+impl std::fmt::Debug for TokenIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenIdentity")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .field("rate_limit_per_min", &self.rate_limit_per_min)
+            .finish()
+    }
+}
+
+impl TokenIdentity {
+    /// Build a validated multi-token identity. Explicit id `default` is
+    /// rejected because it is reserved for the legacy single-token mode.
+    pub fn new(
+        id: &str,
+        token: BearerToken,
+        rate_limit_per_min: Option<u32>,
+    ) -> Result<Self, TokenError> {
+        validate_token_id(id)?;
+        if let Some(limit) = rate_limit_per_min
+            && limit > MAX_RATE_LIMIT_PER_MIN
+        {
+            return Err(TokenError::RateLimitTooHigh);
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            token,
+            rate_limit_per_min,
+        })
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn rate_limit_per_min(&self) -> Option<u32> {
+        self.rate_limit_per_min
+    }
+}
+
+/// The configured token identities. The legacy single token is an implicit
+/// identity with id `default`.
+#[derive(Clone)]
+pub struct TokenSet {
+    identities: Vec<TokenIdentity>,
+}
+
+impl std::fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("identities", &self.identities)
+            .finish()
+    }
+}
+
+impl TokenSet {
+    /// Wrap an existing single bearer token with implicit id `default`.
+    #[must_use]
+    pub fn single(token: BearerToken) -> Self {
+        Self {
+            identities: vec![TokenIdentity {
+                id: DEFAULT_TOKEN_ID.to_owned(),
+                token,
+                rate_limit_per_min: None,
+            }],
+        }
+    }
+
+    /// Parse and validate a multi-token JSON array.
+    pub fn parse_json(raw: &str) -> Result<Self, TokenError> {
+        if raw.len() > MAX_TOKENS_CONFIG_BYTES {
+            return Err(TokenError::ConfigTooLarge);
+        }
+        let entries: Vec<RawTokenEntry> = serde_json::from_str(raw)
+            .map_err(|error| TokenError::InvalidJson(error.to_string()))?;
+        Self::from_entries(entries)
+    }
+
+    /// Read, parse, and validate a multi-token JSON file of bounded size.
+    pub fn parse_file(path: &Path) -> Result<Self, TokenError> {
+        let raw = read_bounded_file(path, MAX_TOKENS_CONFIG_BYTES)?;
+        Self::parse_json(&raw)
+    }
+
+    fn from_entries(entries: Vec<RawTokenEntry>) -> Result<Self, TokenError> {
+        if entries.is_empty() {
+            return Err(TokenError::EmptyTokenList);
+        }
+        if entries.len() > MAX_TOKENS {
+            return Err(TokenError::TooManyTokens(entries.len()));
+        }
+        let mut seen = HashSet::with_capacity(entries.len());
+        let mut identities = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if !seen.insert(entry.id.clone()) {
+                return Err(TokenError::DuplicateTokenId(entry.id));
+            }
+            let token = BearerToken::new(&entry.token)?;
+            identities.push(TokenIdentity::new(
+                &entry.id,
+                token,
+                entry.rate_limit_per_min,
+            )?);
+        }
+        Ok(Self { identities })
+    }
+
+    /// Resolve the configured token identities from exactly one of the legacy
+    /// single-token or multi-token sources.
+    pub fn resolve(
+        single_env_value: Option<&str>,
+        single_file: Option<&Path>,
+        multi_inline: Option<&str>,
+        multi_file: Option<&Path>,
+    ) -> Result<Self, TokenError> {
+        let legacy_active = single_env_value.is_some() || single_file.is_some();
+        let multi_active = multi_inline.is_some() || multi_file.is_some();
+        if legacy_active && multi_active {
+            return Err(TokenError::AmbiguousTokenModes);
+        }
+        if single_env_value.is_some() && single_file.is_some() {
+            return Err(TokenError::Ambiguous);
+        }
+        if multi_inline.is_some() && multi_file.is_some() {
+            return Err(TokenError::AmbiguousTokens);
+        }
+        if let Some(path) = single_file {
+            let raw = read_token_file(path)?;
+            return Ok(Self::single(BearerToken::new(&raw)?));
+        }
+        if let Some(raw) = single_env_value {
+            return Ok(Self::single(BearerToken::new(raw)?));
+        }
+        if let Some(path) = multi_file {
+            return Self::parse_file(path);
+        }
+        if let Some(raw) = multi_inline {
+            return Self::parse_json(raw);
+        }
+        Err(TokenError::Missing)
+    }
+
+    /// Constant-time lookup across every configured token. Comparisons never
+    /// short-circuit on a match; on success the matching identity index and
+    /// reference are returned.
+    #[must_use]
+    pub fn authenticate(&self, presented: &str) -> Option<(usize, &TokenIdentity)> {
+        let presented_digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        let mut matched = None;
+        for (index, identity) in self.identities.iter().enumerate() {
+            if bool::from(identity.token.digest.ct_eq(&presented_digest)) {
+                matched = Some(index);
+            }
+        }
+        matched.map(|index| (index, &self.identities[index]))
+    }
+
+    /// Effective per-minute limit for each identity in lookup order. A
+    /// per-token value overrides the global default; `0` disables limiting.
+    #[must_use]
+    pub fn effective_limits(&self, default_limit_per_min: u32) -> Vec<u32> {
+        self.identities
+            .iter()
+            .map(|identity| identity.rate_limit_per_min.unwrap_or(default_limit_per_min))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.identities.len()
+    }
+
+    #[must_use]
+    pub fn identities(&self) -> &[TokenIdentity] {
+        &self.identities
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTokenEntry {
+    id: String,
+    token: String,
+    #[serde(default)]
+    rate_limit_per_min: Option<u32>,
+}
+
+fn validate_token_id(id: &str) -> Result<(), TokenError> {
+    if id == DEFAULT_TOKEN_ID {
+        return Err(TokenError::ReservedTokenId(id.to_owned()));
+    }
+    if id.is_empty() || id.len() > 32 {
+        return Err(TokenError::InvalidTokenId);
+    }
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return Err(TokenError::InvalidTokenId);
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(TokenError::InvalidTokenId);
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-') {
+        return Err(TokenError::InvalidTokenId);
+    }
+    Ok(())
+}
+
 /// Resolve the token from exactly one of the environment variable or file.
 ///
 /// `token_env` names the environment variable to read (default
@@ -97,17 +363,25 @@ pub fn load_token(token_env: &str, token_file: Option<&Path>) -> Result<BearerTo
 /// Secret mounts are symlinks, so symlinks are followed; the resolved target
 /// must be a regular file of bounded size.
 pub fn read_token_file(path: &Path) -> Result<String, TokenError> {
+    let raw = read_bounded_file(path, MAX_TOKEN_LEN + 2)?;
+    Ok(trim_single_newline(&raw).to_owned())
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<String, TokenError> {
     let metadata = std::fs::metadata(path)
         .map_err(|e| TokenError::ReadFile(format!("{}: {e}", path.display())))?;
     if !metadata.is_file() {
         return Err(TokenError::NotRegularFile);
     }
-    if metadata.len() > (MAX_TOKEN_LEN + 2) as u64 {
-        return Err(TokenError::Length);
+    if metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
+        return Err(if max_bytes == MAX_TOKEN_LEN + 2 {
+            TokenError::Length
+        } else {
+            TokenError::ConfigTooLarge
+        });
     }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| TokenError::ReadFile(format!("{}: {e}", path.display())))?;
-    Ok(trim_single_newline(&raw).to_owned())
+    std::fs::read_to_string(path)
+        .map_err(|e| TokenError::ReadFile(format!("{}: {e}", path.display())))
 }
 
 fn trim_single_newline(raw: &str) -> &str {
@@ -120,31 +394,105 @@ fn trim_single_newline(raw: &str) -> &str {
     }
 }
 
-/// Axum middleware enforcing `Authorization: Bearer <token>` in constant time.
+/// Shared authentication and rate-limiting middleware state.
+#[derive(Clone)]
+pub struct AuthState {
+    pub tokens: Arc<TokenSet>,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub metrics: Arc<Metrics>,
+}
+
+/// Request extension carrying the authenticated token id for downstream
+/// handlers and audit context. Never contains token material.
+#[derive(Debug, Clone)]
+pub struct RequestTokenId(pub String);
+
+/// Axum middleware enforcing `Authorization: Bearer <token>` in constant time
+/// and applying the per-token rate limit after successful authentication.
 pub async fn require_bearer(
-    State(token): State<BearerToken>,
-    request: Request,
+    State(state): State<AuthState>,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let authorized = request
+    let presented = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_bearer)
-        .is_some_and(|presented| token.verify(presented));
+        .and_then(parse_bearer);
+    let authenticated = presented.and_then(|value| state.tokens.authenticate(value));
 
-    if !authorized {
+    let Some((index, identity)) = authenticated else {
         warn!(event = "auth_failed", path = %path, "rejected unauthenticated MCP request");
+        state
+            .metrics
+            .record_auth_request(UNKNOWN_TOKEN_ID, "failure");
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer realm=\"sandbox-mcp\"")],
             Body::empty(),
         )
             .into_response();
+    };
+
+    let token_id = identity.id.clone();
+    state.metrics.record_auth_request(&token_id, "success");
+    info!(
+        event = "auth_success",
+        token_id = %token_id,
+        method = %method,
+        path = %path,
+        "authenticated MCP request"
+    );
+
+    if let RateLimitDecision::Limited { retry_after_secs } = state.rate_limiter.check(index) {
+        let retry_after_secs = retry_after_secs.max(1);
+        state.metrics.record_rate_limited(&token_id);
+        warn!(
+            event = "rate_limited",
+            token_id = %token_id,
+            method = %method,
+            path = %path,
+            retry_after_secs,
+            "rejected rate-limited MCP request"
+        );
+        return rate_limited_response(retry_after_secs);
     }
 
-    next.run(request).await
+    request
+        .extensions_mut()
+        .insert(RequestTokenId(token_id.clone()));
+    let response = next.run(request).await;
+    info!(
+        event = "mcp_request",
+        token_id = %token_id,
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        "handled authenticated MCP request"
+    );
+    response
+}
+
+fn rate_limited_response(retry_after_secs: u64) -> Response {
+    let retry_after_secs = retry_after_secs.max(1);
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "error": {
+                "code": "RATE_LIMITED",
+                "message": "rate limit exceeded; retry after the indicated number of seconds"
+            }
+        })),
+    )
+        .into_response();
+    let retry_after = HeaderValue::from_str(&retry_after_secs.to_string())
+        .unwrap_or_else(|_| HeaderValue::from_static("1"));
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, retry_after);
+    response
 }
 
 fn parse_bearer(header_value: &str) -> Option<&str> {
@@ -159,6 +507,10 @@ fn parse_bearer(header_value: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(id: &str, token: &str) -> String {
+        serde_json::json!({"id": id, "token": token}).to_string()
+    }
 
     #[test]
     fn verify_accepts_exact_token_and_rejects_others() {
@@ -234,5 +586,300 @@ mod tests {
         let debug = format!("{token:?}");
         assert!(!debug.contains("super-secret"));
         assert!(debug.contains("redacted"));
+
+        let identity = TokenIdentity::new("worker", token.clone(), Some(60)).unwrap();
+        let debug = format!("{identity:?}");
+        assert!(!debug.contains("super-secret"));
+        assert!(debug.contains("worker"));
+
+        let set = TokenSet::single(token);
+        let debug = format!("{set:?}");
+        assert!(!debug.contains("super-secret"));
+        assert!(debug.contains("default"));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_response_has_json_body_and_retry_after() {
+        use http_body_util::BodyExt as _;
+
+        let response = rate_limited_response(7);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("7")
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/json"))
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], "RATE_LIMITED");
+        assert!(
+            payload["error"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+
+        // A zero wait is clamped to the required minimum of one second.
+        let response = rate_limited_response(0);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn single_token_is_implicit_default_identity() {
+        let token = BearerToken::new("0123456789abcdef-token").unwrap();
+        let set = TokenSet::single(token);
+        assert_eq!(set.count(), 1);
+        assert_eq!(set.identities()[0].id(), DEFAULT_TOKEN_ID);
+        assert_eq!(set.identities()[0].rate_limit_per_min(), None);
+        assert_eq!(set.effective_limits(60), vec![60]);
+        let (index, identity) = set.authenticate("0123456789abcdef-token").unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(identity.id(), "default");
+        assert!(set.authenticate("0123456789abcdef-tokeN").is_none());
+    }
+
+    #[test]
+    fn parses_valid_multi_token_json_and_overrides() {
+        let raw = serde_json::json!([
+            {"id": "zeroclaw", "token": "token-zeroclaw-0123456789", "rate_limit_per_min": 60},
+            {"id": "agent_2", "token": "token-agent-2-0123456789", "rate_limit_per_min": 0},
+            {"id": "unlimited", "token": "token-unlimited-0123456789"}
+        ])
+        .to_string();
+        let set = TokenSet::parse_json(&raw).unwrap();
+        assert_eq!(set.count(), 3);
+        assert_eq!(set.identities()[0].rate_limit_per_min(), Some(60));
+        assert_eq!(set.identities()[1].rate_limit_per_min(), Some(0));
+        assert_eq!(set.identities()[2].rate_limit_per_min(), None);
+        assert_eq!(set.effective_limits(30), vec![60, 0, 30]);
+
+        let (index, identity) = set.authenticate("token-agent-2-0123456789").unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(identity.id(), "agent_2");
+        let (index, identity) = set.authenticate("token-zeroclaw-0123456789").unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(identity.id(), "zeroclaw");
+        assert!(set.authenticate("token-unlimited-0123456788").is_none());
+        assert!(set.authenticate("").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_multi_token_configs() {
+        // Empty list / too many tokens.
+        assert_eq!(
+            TokenSet::parse_json("[]").unwrap_err(),
+            TokenError::EmptyTokenList
+        );
+        let many: Vec<_> = (0..=MAX_TOKENS)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("id{i}"),
+                    "token": format!("token-{i:04}-0123456789")
+                })
+            })
+            .collect();
+        assert!(matches!(
+            TokenSet::parse_json(&serde_json::Value::Array(many).to_string()).unwrap_err(),
+            TokenError::TooManyTokens(_)
+        ));
+
+        // Invalid JSON and unknown fields.
+        assert!(matches!(
+            TokenSet::parse_json("{not json").unwrap_err(),
+            TokenError::InvalidJson(_)
+        ));
+        let unknown = r#"[{"id":"a","token":"token-a-0123456789","extra":1}]"#;
+        assert!(matches!(
+            TokenSet::parse_json(unknown).unwrap_err(),
+            TokenError::InvalidJson(_)
+        ));
+
+        // Reserved, duplicate, and malformed ids.
+        assert_eq!(
+            TokenSet::parse_json(&format!(
+                "[{}]",
+                entry("default", "token-default-0123456789")
+            ))
+            .unwrap_err(),
+            TokenError::ReservedTokenId("default".into())
+        );
+        assert_eq!(
+            TokenSet::parse_json(&format!(
+                "[{},{}]",
+                entry("dup", "token-one-0123456789"),
+                entry("dup", "token-two-0123456789")
+            ))
+            .unwrap_err(),
+            TokenError::DuplicateTokenId("dup".into())
+        );
+        for bad_id in [
+            "",
+            "Upper",
+            "-leading",
+            "_leading",
+            "has space",
+            "a.b",
+            &"a".repeat(33),
+        ] {
+            let raw = serde_json::json!([{
+                "id": bad_id,
+                "token": "token-valid-0123456789"
+            }])
+            .to_string();
+            assert_eq!(
+                TokenSet::parse_json(&raw).unwrap_err(),
+                TokenError::InvalidTokenId,
+                "{bad_id:?}"
+            );
+        }
+
+        // Invalid tokens.
+        assert_eq!(
+            TokenSet::parse_json(&format!("[{}]", entry("a", "short"))).unwrap_err(),
+            TokenError::Length
+        );
+        assert_eq!(
+            TokenSet::parse_json(&format!("[{}]", entry("a", "has whitespace 0123456789")))
+                .unwrap_err(),
+            TokenError::InvalidCharacters
+        );
+
+        // Invalid rate limits.
+        let too_high = serde_json::json!([{
+            "id": "a",
+            "token": "token-valid-0123456789",
+            "rate_limit_per_min": MAX_RATE_LIMIT_PER_MIN + 1
+        }])
+        .to_string();
+        assert_eq!(
+            TokenSet::parse_json(&too_high).unwrap_err(),
+            TokenError::RateLimitTooHigh
+        );
+        let negative = r#"[{"id":"a","token":"token-valid-0123456789","rate_limit_per_min":-1}]"#;
+        assert!(matches!(
+            TokenSet::parse_json(negative).unwrap_err(),
+            TokenError::InvalidJson(_)
+        ));
+
+        // Bounded config size.
+        let huge = "x".repeat(MAX_TOKENS_CONFIG_BYTES + 1);
+        assert_eq!(
+            TokenSet::parse_json(&huge).unwrap_err(),
+            TokenError::ConfigTooLarge
+        );
+    }
+
+    #[test]
+    fn parse_errors_never_contain_token_values() {
+        let secret = "super-secret-token-value-1234567890";
+        let raw = serde_json::json!([{"id": "Bad", "token": secret}]).to_string();
+        let message = TokenSet::parse_json(&raw).unwrap_err().to_string();
+        assert!(!message.contains(secret), "{message}");
+        let raw = serde_json::json!([{"id": "ok", "token": "short-secret"}]).to_string();
+        let message = TokenSet::parse_json(&raw).unwrap_err().to_string();
+        assert!(!message.contains("short-secret"), "{message}");
+    }
+
+    #[test]
+    fn resolves_single_and_multi_sources_with_mutual_exclusivity() {
+        // Legacy single env unchanged.
+        let single = TokenSet::resolve(Some("single-token-0123456789"), None, None, None).unwrap();
+        assert_eq!(single.count(), 1);
+        assert_eq!(single.identities()[0].id(), DEFAULT_TOKEN_ID);
+        assert!(single.authenticate("single-token-0123456789").is_some());
+
+        // Multi inline.
+        let multi_raw = format!("[{}]", entry("zeroclaw", "multi-token-0123456789"));
+        let multi = TokenSet::resolve(None, None, Some(&multi_raw), None).unwrap();
+        assert_eq!(multi.count(), 1);
+        assert_eq!(multi.identities()[0].id(), "zeroclaw");
+
+        let dir =
+            std::env::temp_dir().join(format!("sandbox-mcp-tokens-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let single_file = dir.join("single");
+        let tokens_file = dir.join("tokens.json");
+        std::fs::write(&single_file, "single-token-0123456789\n").unwrap();
+        std::fs::write(&tokens_file, format!("{multi_raw}\n")).unwrap();
+
+        let from_single_file = TokenSet::resolve(None, Some(&single_file), None, None).unwrap();
+        assert_eq!(from_single_file.identities()[0].id(), DEFAULT_TOKEN_ID);
+        let from_multi_file = TokenSet::resolve(None, None, None, Some(&tokens_file)).unwrap();
+        assert_eq!(from_multi_file.identities()[0].id(), "zeroclaw");
+
+        // Non-exclusive combinations fail closed.
+        assert_eq!(
+            TokenSet::resolve(None, None, None, None).unwrap_err(),
+            TokenError::Missing
+        );
+        assert_eq!(
+            TokenSet::resolve(
+                Some("single-token-0123456789"),
+                Some(&single_file),
+                None,
+                None
+            )
+            .unwrap_err(),
+            TokenError::Ambiguous
+        );
+        assert_eq!(
+            TokenSet::resolve(None, None, Some(&multi_raw), Some(&tokens_file)).unwrap_err(),
+            TokenError::AmbiguousTokens
+        );
+        assert_eq!(
+            TokenSet::resolve(
+                Some("single-token-0123456789"),
+                None,
+                Some(&multi_raw),
+                None
+            )
+            .unwrap_err(),
+            TokenError::AmbiguousTokenModes
+        );
+        assert_eq!(
+            TokenSet::resolve(None, Some(&single_file), None, Some(&tokens_file)).unwrap_err(),
+            TokenError::AmbiguousTokenModes
+        );
+        assert_eq!(
+            TokenSet::resolve(
+                Some("single-token-0123456789"),
+                None,
+                None,
+                Some(&tokens_file)
+            )
+            .unwrap_err(),
+            TokenError::AmbiguousTokenModes
+        );
+
+        // Multi files also enforce bounds and regular files.
+        let huge_file = dir.join("huge.json");
+        std::fs::write(&huge_file, "x".repeat(MAX_TOKENS_CONFIG_BYTES + 1)).unwrap();
+        assert_eq!(
+            TokenSet::parse_file(&huge_file).unwrap_err(),
+            TokenError::ConfigTooLarge
+        );
+        assert_eq!(
+            TokenSet::parse_file(&dir).unwrap_err(),
+            TokenError::NotRegularFile
+        );
+        assert!(matches!(
+            TokenSet::parse_file(dir.join("missing").as_path()).unwrap_err(),
+            TokenError::ReadFile(_)
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -14,7 +14,11 @@ It shows the minimum changes needed on top of the base in `deploy/kustomize/`.
    The token must be at least 16 ASCII characters without whitespace; 32 random
    bytes (64 hex characters) is recommended. The server fails closed if it is
    missing. To mount the token from a file instead, patch the Deployment to set
-   `SANDBOX_MCP_TOKEN_FILE` and remove the `SANDBOX_MCP_TOKEN` env var.
+   `SANDBOX_MCP_TOKEN_FILE` and remove the `SANDBOX_MCP_TOKEN` env var. For
+   optional multi-token identities and per-token rate limits, use a separate
+   Secret with `SANDBOX_MCP_TOKENS_FILE` (mounted JSON) or `SANDBOX_MCP_TOKENS`
+   (inline JSON) and remove `SANDBOX_MCP_TOKEN`; the modes are mutually
+   exclusive and token config is read once at startup (rotate by restarting).
 
 2. **Kubernetes API egress CIDR** in `patch-network-egress.yaml`: replace
    `203.0.113.10/32` with the API server endpoint or service VIP your cluster

@@ -21,6 +21,8 @@ pub const METRIC_SANDBOX_IDLE_EXPIRES_TIMESTAMP_SECONDS: &str =
     "sandbox_mcp_sandbox_idle_expires_timestamp_seconds";
 pub const METRIC_SANDBOX_AGE_SECONDS: &str = "sandbox_mcp_sandbox_age_seconds";
 pub const METRIC_BUILD_INFO: &str = "sandbox_mcp_build_info";
+pub const METRIC_AUTH_REQUESTS_TOTAL: &str = "sandbox_mcp_auth_requests_total";
+pub const METRIC_RATE_LIMITED_TOTAL: &str = "sandbox_mcp_rate_limited_total";
 
 #[derive(Debug, Error)]
 pub enum MetricsError {
@@ -46,6 +48,8 @@ pub struct Metrics {
     cleanup_failures_total: IntCounterVec,
     file_transfer_total: IntCounterVec,
     file_transfer_bytes_total: IntCounterVec,
+    auth_requests_total: IntCounterVec,
+    rate_limited_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -159,6 +163,22 @@ impl Metrics {
             &["direction"],
         )
         .map_err(|e| MetricsError::Register(e.to_string()))?;
+        let auth_requests_total = IntCounterVec::new(
+            Opts::new(
+                METRIC_AUTH_REQUESTS_TOTAL,
+                "Total authenticated MCP request attempts by token id and outcome (success, failure)",
+            ),
+            &["token_id", "outcome"],
+        )
+        .map_err(|e| MetricsError::Register(e.to_string()))?;
+        let rate_limited_total = IntCounterVec::new(
+            Opts::new(
+                METRIC_RATE_LIMITED_TOTAL,
+                "Total MCP requests rejected by the per-token rate limiter",
+            ),
+            &["token_id"],
+        )
+        .map_err(|e| MetricsError::Register(e.to_string()))?;
         let build_info = IntGauge::new(METRIC_BUILD_INFO, "sandbox-mcp build information")
             .map_err(|e| MetricsError::Register(e.to_string()))?;
 
@@ -175,6 +195,8 @@ impl Metrics {
             Box::new(cleanup_failures_total.clone()),
             Box::new(file_transfer_total.clone()),
             Box::new(file_transfer_bytes_total.clone()),
+            Box::new(auth_requests_total.clone()),
+            Box::new(rate_limited_total.clone()),
             Box::new(build_info.clone()),
         ] {
             register(collector)?;
@@ -196,6 +218,8 @@ impl Metrics {
             cleanup_failures_total,
             file_transfer_total,
             file_transfer_bytes_total,
+            auth_requests_total,
+            rate_limited_total,
         })
     }
 
@@ -265,6 +289,16 @@ impl Metrics {
         }
     }
 
+    pub fn record_auth_request(&self, token_id: &str, outcome: &str) {
+        self.auth_requests_total
+            .with_label_values(&[token_id, outcome])
+            .inc();
+    }
+
+    pub fn record_rate_limited(&self, token_id: &str) {
+        self.rate_limited_total.with_label_values(&[token_id]).inc();
+    }
+
     /// Render the registry in Prometheus text exposition format.
     pub fn encode(&self) -> Result<String, MetricsError> {
         let families = self.registry.gather();
@@ -292,6 +326,9 @@ mod tests {
         metrics.set_sandbox_lifecycle("sbx-test", 1_700_000_000.0, 12.5);
         metrics.record_cleanup_failure("orphan");
         metrics.record_file_transfer("upload", "success", 10);
+        metrics.record_auth_request("default", "success");
+        metrics.record_auth_request("unknown", "failure");
+        metrics.record_rate_limited("default");
         let text = metrics.encode().unwrap();
         for name in [
             METRIC_CREATE_TOTAL,
@@ -306,6 +343,8 @@ mod tests {
             METRIC_CLEANUP_FAILURES_TOTAL,
             METRIC_FILE_TRANSFER_TOTAL,
             METRIC_FILE_TRANSFER_BYTES_TOTAL,
+            METRIC_AUTH_REQUESTS_TOTAL,
+            METRIC_RATE_LIMITED_TOTAL,
             METRIC_BUILD_INFO,
         ] {
             assert!(text.contains(name), "missing {name} in:\n{text}");
@@ -318,6 +357,13 @@ mod tests {
         assert!(text.contains("sandbox_mcp_sandbox_age_seconds{sandbox_id=\"sbx-test\"} 12.5"));
         assert!(text.contains("sandbox_mcp_exec_output_bytes_count 1"));
         assert!(text.contains("sandbox_mcp_exec_truncated_total 1"));
+        assert!(text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"success\",token_id=\"default\"} 1"
+        ));
+        assert!(text.contains(
+            "sandbox_mcp_auth_requests_total{outcome=\"failure\",token_id=\"unknown\"} 1"
+        ));
+        assert!(text.contains("sandbox_mcp_rate_limited_total{token_id=\"default\"} 1"));
 
         metrics.clear_sandbox_lifecycle("sbx-test");
         let text = metrics.encode().unwrap();
