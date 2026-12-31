@@ -44,7 +44,9 @@ is a template overlay for them.
   privileged containers, seccomp `RuntimeDefault`, drop `ALL` capabilities with
   at most the minimal package-manager allowlist, only `emptyDir` volumes, the
   exact sandbox image from `sandbox-mcp-config`, required labels, and resource
-  requests/limits. DNS must stay default (`dnsPolicy` absent or `ClusterFirst`,
+  requests/limits, including label `sandbox-mcp.io/network` set to `public` or
+  `none` (the server sets it from `sandbox_create.network`). DNS must stay
+  default (`dnsPolicy` absent or `ClusterFirst`,
   `dnsConfig` absent/empty) and placement overrides are denied: `nodeName` is
   absent on create and may only keep its assigned value on update (scheduler
   binding uses `pods/binding`, not matched by the policy), `nodeSelector` is
@@ -62,16 +64,26 @@ is a template overlay for them.
   - `sandbox-mcp`: ingress only from pods labeled
     `sandbox-mcp.io/client: "true"` on 8080 and from namespace `monitoring` on
     9090; egress only DNS and the Kubernetes API CIDR.
-  - `sandbox-workloads`: no ingress; egress only DNS plus public IPv4 excluding
-    `169.254.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and
-    `100.64.0.0/10`. Add an IPv6 rule on dual-stack clusters.
+  - `sandbox-workloads`: selects `app.kubernetes.io/name: sandbox-mcp-sandbox`
+    and `sandbox-mcp.io/network: public`; no ingress; egress only DNS plus public
+    IPv4 excluding `169.254.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`,
+    `192.168.0.0/16`, and `100.64.0.0/10`. Add an IPv6 rule on dual-stack
+    clusters.
+  - `sandbox-workloads-none`: selects `app.kubernetes.io/name:
+    sandbox-mcp-sandbox` and `sandbox-mcp.io/network: none` with `ingress: []`
+    and `egress: []` (no egress at all, including DNS). Use
+    `sandbox_create` with `network: "none"` for network-isolated sandboxes.
 
 ## Notes and caveats
 
 - **Single replica only.** The active sandbox slot and TTL timers are in
   process memory. Scaling the Deployment above one replica can create two
   active sandboxes; the ResourceQuota allows two pods only to give headroom for
-  a terminating pod during replacement.
+  a terminating pod during replacement. On restart, the server re-adopts the
+  newest surviving labeled Pending/Running sandbox pod (preserving id, label,
+  network label, and pod-creation-anchored hard lifetime) and deletes older or
+  malformed labeled pods; keep the `sandbox-workloads` namespace dedicated to
+  this server.
 - **Kubelet probes vs. ingress NetworkPolicy.** Some CNIs evaluate node-originated
   probe traffic against NetworkPolicy. If `/healthz` probes fail after applying,
   add an ingress rule on port 8080 allowing your node CIDR.

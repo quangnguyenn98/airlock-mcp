@@ -32,7 +32,9 @@ mcp_bundles = ["personal_sandbox"]
 
 # Optional: auto-approve sandbox tools under your risk profile. Tool names are
 # <server_name>__<tool_name>. Adjust to your policy; sandbox_exec allows
-# arbitrary commands inside the sandbox by design.
+# arbitrary commands inside the sandbox by design, sandbox_reset destroys the
+# workspace contents, and sandbox_create defaults to network = "public"
+# (pass network = "none" for no egress at all, including DNS).
 [risk_profiles.default]
 auto_approve = [
   "sandbox_personal__sandbox_create",
@@ -40,5 +42,7 @@ auto_approve = [
   "sandbox_personal__sandbox_upload",
   "sandbox_personal__sandbox_download",
   "sandbox_personal__sandbox_status",
+  "sandbox_personal__sandbox_extend",
+  "sandbox_personal__sandbox_reset",
   "sandbox_personal__sandbox_destroy",
 ]

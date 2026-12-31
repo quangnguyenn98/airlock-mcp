@@ -20,6 +20,8 @@ pub trait SandboxBackend: Send + Sync {
     async fn kill_job(&self, sandbox_id: &str, job_id: &str) -> Result<KillJobResult, BackendError>;
     async fn list_dir(&self, sandbox_id: &str, path: Option<&str>, long: bool) -> Result<DirectoryListing, BackendError>;
     async fn destroy(&self, sandbox_id: &str) -> Result<bool, BackendError>;
+    async fn list_existing(&self) -> Result<Vec<ExistingSandbox>, BackendError>;
+    async fn delete_existing(&self, sandbox: &ExistingSandbox) -> Result<bool, BackendError>;
     async fn cleanup_orphans(&self, active_sandbox_id: Option<&str>) -> Result<Vec<String>, BackendError>;
 }
 ```
@@ -54,10 +56,20 @@ Contract notes:
 - `list_dir` lists a workspace-relative directory without following symlinks,
   returning at most 1000 entries plus a `truncated` flag; `long` adds size,
   mode, and mtime.
+- `create` receives the immutable `network: NetworkMode` (`public` or `none`)
+  and must carry it on the resource (the Kubernetes backend records it in the
+  `sandbox-mcp.io/network` label).
 - `destroy` is idempotent and immediate: deleting a missing sandbox succeeds
   with `false`. It must not wait for running commands.
+- `list_existing` returns managed resources for startup re-adoption, including
+  original `sandbox_id`, user label, network mode, creation time, phase, and
+  whether the resource is terminating. Malformed resources may carry `None`
+  for `sandbox_id`/`created_at` so the manager can delete them as orphans with
+  `delete_existing`. `delete_existing` deletes by the backend's own identity
+  (pod name in Kubernetes).
 - `cleanup_orphans` removes managed sandboxes other than `active_sandbox_id`
-  (crash recovery). It is called periodically and on startup.
+  (crash recovery). It is called periodically and on startup, and must not
+  delete a sandbox adopted at startup.
 - Errors are typed (`NotFound`, `NotRunning`, `FileNotFound`, `PathEscape`,
   `FileTooLarge`, `Timeout`, `Invalid`, `Kubernetes`, `Internal`); the manager
   maps them to stable structured tool error codes and clears a dead slot.
@@ -69,9 +81,9 @@ Contract notes:
 - Creates one Pod per sandbox in the configured namespace with a deterministic
   name `sandbox-<sandbox_id>` and labels:
   `app.kubernetes.io/name=sandbox-mcp-sandbox`,
-  `app.kubernetes.io/managed-by=sandbox-mcp`, `sandbox-mcp.io/sandbox-id=<id>`.
-  The optional user label is stored as the annotation
-  `sandbox-mcp.io/user-label`.
+  `app.kubernetes.io/managed-by=sandbox-mcp`, `sandbox-mcp.io/sandbox-id=<id>`,
+  and `sandbox-mcp.io/network=public|none`. The optional user label is stored
+  as the annotation `sandbox-mcp.io/user-label`.
 - Pod spec invariants (asserted by unit tests and enforced fail-closed by the
   ValidatingAdmissionPolicy in `deploy/kustomize`):
   - `runtimeClassName: gvisor`, `restartPolicy: Never`,
@@ -120,16 +132,21 @@ Contract notes:
 - `destroy` deletes the deterministic Pod with grace period 0. `status` gets
   the Pod and maps 404 to `exists: false`. `cleanup_orphans` lists Pods labeled
   `app.kubernetes.io/managed-by=sandbox-mcp` and deletes any not matching the
-  active id, skipping already-terminating Pods.
+  active id, skipping already-terminating Pods. `list_existing` lists the same
+  labeled Pods and parses the sandbox id, user-label annotation, network label
+  (missing/invalid defaults to `public`), creation timestamp, phase, and
+  deletion timestamp for startup re-adoption; `delete_existing` deletes by Pod
+  name so malformed labeled Pods can be removed as orphans.
 - RBAC needs only `pods` get/list/watch/create/delete, `pods/exec`
   create/get, and `pods/log` get in the sandbox namespace.
 
 ## Fake backend (tests and local development)
 
 `FakeBackend` in `src/backend/fake.rs` keeps sandboxes/files/jobs in memory and
-returns scripted exec results (`push_exec_result`), records calls for
-assertions, simulates orphans, and stores simulated background job metadata
-and logs in its in-memory file map (`finish_job` lets tests mark a job exited).
+returns scripted exec results (`push_exec_result`), records calls and network
+modes for assertions, simulates re-adoptable existing pods and list failures,
+simulates orphans, and stores simulated background job metadata and logs in its
+in-memory file map (`finish_job` lets tests mark a job exited).
 It provides **no isolation whatsoever**; it exists so `cargo test` passes
 without a cluster and so `--backend fake` can be used for local UI/MCP wiring.
 Never use it with untrusted input.

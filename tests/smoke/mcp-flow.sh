@@ -82,7 +82,7 @@ echo "PASS: notifications/initialized"
 status="$(post_rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' "$session" "$WORK/list")"
 [[ "$status" == "200" ]] || { echo "FAIL: tools/list HTTP $status" >&2; exit 1; }
 list_json="$(python3 -c "$SSE_PARSER" < "$WORK/list.body")"
-python3 -c 'import json,sys; names=sorted(t["name"] for t in json.loads(sys.argv[1])["result"]["tools"]); expected=sorted(["sandbox_create","sandbox_exec","sandbox_upload","sandbox_download","sandbox_status","sandbox_destroy"]); assert names==expected, names' "$list_json"
+python3 -c 'import json,sys; names=sorted(t["name"] for t in json.loads(sys.argv[1])["result"]["tools"]); expected=sorted(["sandbox_create","sandbox_exec","sandbox_upload","sandbox_download","sandbox_status","sandbox_extend","sandbox_reset","sandbox_destroy","sandbox_ls","sandbox_jobs","sandbox_kill"]); assert names==expected, names' "$list_json"
 echo "PASS: tools/list"
 
 call_tool() {

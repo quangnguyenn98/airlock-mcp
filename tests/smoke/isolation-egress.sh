@@ -42,6 +42,7 @@ metadata:
     app.kubernetes.io/name: sandbox-mcp-sandbox
     app.kubernetes.io/managed-by: sandbox-mcp
     sandbox-mcp.io/sandbox-id: $SANDBOX_ID
+    sandbox-mcp.io/network: public
   annotations:
     sandbox-mcp.io/user-label: isolation-smoke-test
 spec:

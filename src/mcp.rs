@@ -1,8 +1,9 @@
 //! MCP tool surface implemented with `rmcp`.
 //!
-//! Nine tools are exposed: `sandbox_create`, `sandbox_exec`, `sandbox_upload`,
-//! `sandbox_download`, `sandbox_status`, `sandbox_destroy`, `sandbox_ls`,
-//! `sandbox_jobs`, and `sandbox_kill`. Inputs are described with JSON Schema
+//! Eleven tools are exposed: `sandbox_create`, `sandbox_exec`, `sandbox_upload`,
+//! `sandbox_download`, `sandbox_status`, `sandbox_extend`, `sandbox_reset`,
+//! `sandbox_destroy`, `sandbox_ls`, `sandbox_jobs`, and `sandbox_kill`.
+//! Inputs are described with JSON Schema
 //! generated from `serde`/`schemars` types. Tool errors are returned as
 //! `isError: true` results with structured JSON so the model can see and
 //! correct them.
@@ -24,6 +25,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::backend::NetworkMode;
 use crate::manager::{DownloadOutput, ExecOptions, ManagerError, SandboxManager, TransferEncoding};
 
 pub const TOOL_CREATE: &str = "sandbox_create";
@@ -31,6 +33,8 @@ pub const TOOL_EXEC: &str = "sandbox_exec";
 pub const TOOL_UPLOAD: &str = "sandbox_upload";
 pub const TOOL_DOWNLOAD: &str = "sandbox_download";
 pub const TOOL_STATUS: &str = "sandbox_status";
+pub const TOOL_EXTEND: &str = "sandbox_extend";
+pub const TOOL_RESET: &str = "sandbox_reset";
 pub const TOOL_DESTROY: &str = "sandbox_destroy";
 pub const TOOL_LS: &str = "sandbox_ls";
 pub const TOOL_JOBS: &str = "sandbox_jobs";
@@ -39,9 +43,14 @@ pub const TOOL_KILL: &str = "sandbox_kill";
 const INSTRUCTIONS: &str = "Tools for running untrusted code in an isolated gVisor sandbox on Kubernetes. \
 Call sandbox_create before sandbox_exec/upload/download/ls/jobs/kill. Only one sandbox is active at a \
 time; pass sandbox_id when you have one, otherwise the active sandbox is used. Files live under /workspace \
-and persist across calls until the sandbox is destroyed or its idle/max lifetime expires. Commands run as \
-root inside the sandbox, but the sandbox has no credentials, no host mounts, and no access to private \
-cluster networks; do not place secrets in it. sandbox_exec accepts per-call env vars (not HOME/TMPDIR/PATH), \
+and persist across calls until the sandbox is destroyed or its idle/max lifetime expires; sandbox_reset \
+destroys the current sandbox and starts a fresh empty one with the same label and network mode (no \
+workspace restore). sandbox_create accepts network='public' (default: DNS plus public internet, private \
+and metadata ranges blocked) or network='none' (no egress at all, including DNS); the mode is immutable \
+for the sandbox lifetime and a conflicting create returns NETWORK_MISMATCH. sandbox_extend explicitly \
+extends the idle TTL (bounded by idle_ttl_seconds and the hard max lifetime). Commands run as root inside \
+the sandbox, but the sandbox has no credentials, no host mounts, and no access to private cluster \
+networks; do not place secrets in it. sandbox_exec accepts per-call env vars (not HOME/TMPDIR/PATH), \
 remembers the last explicit cwd per sandbox, and can run detached background jobs (sandbox_jobs lists them, \
 sandbox_kill terminates them; jobs do not keep the sandbox alive and die with it). Truncated exec output \
 returns a log_path under the workspace; sandbox_download supports offset/length slices; sandbox_ls lists \
@@ -53,6 +62,12 @@ so clients can materialize them as attachments without base64 entering the model
 struct CreateArgs {
     /// Optional short human-readable label stored with the sandbox.
     label: Option<String>,
+    /// Network mode: `public` (default for a new sandbox; DNS plus public
+    /// internet with private/metadata ranges blocked) or `none` (no egress at
+    /// all, including DNS). Immutable for the sandbox lifetime. When a sandbox
+    /// is already active, omit this to return it unchanged or pass the same
+    /// mode; a different mode returns `NETWORK_MISMATCH`.
+    network: Option<NetworkMode>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -179,6 +194,24 @@ struct StatusArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ExtendArgs {
+    /// Sandbox to extend. Optional when a single sandbox is active.
+    sandbox_id: Option<String>,
+    /// Idle TTL in seconds to set from now. Defaults to `idle_ttl_seconds` and
+    /// must be `1..=idle_ttl_seconds`; the effective expiry is capped by the
+    /// hard max lifetime. Counts as sandbox activity.
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ResetArgs {
+    /// Sandbox to reset. Optional when a single sandbox is active.
+    sandbox_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct DestroyArgs {
     /// Sandbox to destroy. Optional; if provided it must match the active
     /// sandbox id. Destroying a missing sandbox is idempotent.
@@ -226,7 +259,8 @@ impl McpHandler {
         let max_file_kib = config.max_file_bytes / 1024;
         let default_timeout = config.exec_default_timeout.as_secs();
         let max_timeout = config.exec_max_timeout.as_secs();
-        let idle_minutes = config.idle_ttl.as_secs() / 60;
+        let idle_ttl_seconds = config.idle_ttl.as_secs();
+        let idle_minutes = idle_ttl_seconds / 60;
         let max_hours = config.max_lifetime.as_secs() / 3600;
         let limits = &config.limits;
 
@@ -235,6 +269,8 @@ impl McpHandler {
         let upload_schema = schema_for_input::<UploadArgs>().expect("upload schema");
         let download_schema = schema_for_input::<DownloadArgs>().expect("download schema");
         let status_schema = schema_for_input::<StatusArgs>().expect("status schema");
+        let extend_schema = schema_for_input::<ExtendArgs>().expect("extend schema");
+        let reset_schema = schema_for_input::<ResetArgs>().expect("reset schema");
         let destroy_schema = schema_for_input::<DestroyArgs>().expect("destroy schema");
         let ls_schema = schema_for_input::<LsArgs>().expect("ls schema");
         let jobs_schema = schema_for_input::<JobsArgs>().expect("jobs schema");
@@ -245,9 +281,12 @@ impl McpHandler {
                 TOOL_CREATE,
                 format!(
                     "Create or return the active isolated gVisor sandbox for running untrusted code. \
-Only one sandbox can be active at a time: if one already exists it is returned with created=false. \
-Limits: {} CPU, {} memory, /workspace {} (emptyDir), /tmp {}; idle TTL {} minutes; max lifetime {} hours. \
-The sandbox starts empty and is destroyed automatically on expiry or via sandbox_destroy.",
+Only one sandbox can be active at a time: if one already exists it is returned with created=false when \
+network is omitted or matches; a different explicit network returns NETWORK_MISMATCH. network is \
+'public' (default for a new sandbox: DNS plus public internet, private/metadata ranges blocked) or \
+'none' (no egress at all, including DNS), immutable for the sandbox lifetime. Limits: {} CPU, {} memory, \
+/workspace {} (emptyDir), /tmp {}; idle TTL {} minutes; max lifetime {} hours. The sandbox starts empty \
+and is destroyed automatically on expiry or via sandbox_destroy/sandbox_reset.",
                     limits.cpu_limit,
                     limits.memory_limit,
                     limits.workspace_size_limit,
@@ -306,13 +345,36 @@ as an attachment."
             .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true)),
             Tool::new(
                 TOOL_STATUS,
-                "Report whether a sandbox exists, its pod phase, creation time, idle/max lifetime deadlines, \
-resource limits, and the most recent exec summary (bounded command preview, exit code, duration, timeout, \
-truncation)."
+                "Report whether a sandbox exists, its pod phase, label, network mode, whether it was \
+re-adopted after a server restart, creation time, idle/max lifetime deadlines, resource limits, and the \
+most recent exec summary (bounded command preview, exit code, duration, timeout, truncation). Read-only: \
+use sandbox_extend to extend the idle TTL."
                     .to_owned(),
                 status_schema,
             )
             .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true)),
+            Tool::new(
+                TOOL_EXTEND,
+                format!(
+                    "Explicitly extend the active sandbox's idle TTL without changing the hard max lifetime \
+or workspace contents. ttl_secs defaults to idle_ttl_seconds ({idle_minutes} minutes) and must be in \
+1..={idle_ttl_seconds}; larger or zero values return INVALID_ARGUMENTS. Rejected if the sandbox has reached \
+its hard max lifetime. Sets idle_expires_at = min(now + ttl_secs, max_lifetime_expires_at), counts as \
+activity, and returns sandbox_id, ttl_seconds, idle_expires_at, and max_lifetime_expires_at."
+                ),
+                extend_schema,
+            )
+            .with_annotations(ToolAnnotations::new().destructive(false).idempotent(false)),
+            Tool::new(
+                TOOL_RESET,
+                "Destroy the active sandbox immediately and create a fresh empty sandbox with the same label \
+and network mode. Returns a NEW sandbox_id and the sandbox_create-style output with created=true. \
+/workspace contents are NOT restored or snapshotted (future work). Returns NO_ACTIVE_SANDBOX when no \
+sandbox is active; destroy/create failures return structured errors."
+                    .to_owned(),
+                reset_schema,
+            )
+            .with_annotations(ToolAnnotations::new().destructive(true).idempotent(false)),
             Tool::new(
                 TOOL_DESTROY,
                 "Immediately delete the active sandbox pod and all processes, background jobs, and files in \
@@ -355,7 +417,7 @@ returns a clean result with killed=false, and a missing job returns JOB_NOT_FOUN
         match name {
             TOOL_CREATE => {
                 let args: CreateArgs = parse_args(args)?;
-                let output = self.manager.create(args.label).await?;
+                let output = self.manager.create(args.label, args.network).await?;
                 to_value(&output)
             }
             TOOL_EXEC => {
@@ -424,6 +486,19 @@ returns a clean result with killed=false, and a missing job returns JOB_NOT_FOUN
             TOOL_STATUS => {
                 let args: StatusArgs = parse_args(args)?;
                 let output = self.manager.status(args.sandbox_id.as_deref()).await?;
+                to_value(&output)
+            }
+            TOOL_EXTEND => {
+                let args: ExtendArgs = parse_args(args)?;
+                let output = self
+                    .manager
+                    .extend(args.sandbox_id.as_deref(), args.ttl_secs)
+                    .await?;
+                to_value(&output)
+            }
+            TOOL_RESET => {
+                let args: ResetArgs = parse_args(args)?;
+                let output = self.manager.reset(args.sandbox_id.as_deref()).await?;
                 to_value(&output)
             }
             TOOL_DESTROY => {
@@ -592,6 +667,8 @@ impl ServerHandler for McpHandler {
                 | TOOL_UPLOAD
                 | TOOL_DOWNLOAD
                 | TOOL_STATUS
+                | TOOL_EXTEND
+                | TOOL_RESET
                 | TOOL_DESTROY
                 | TOOL_LS
                 | TOOL_JOBS
@@ -685,6 +762,8 @@ mod tests {
                 TOOL_UPLOAD,
                 TOOL_DOWNLOAD,
                 TOOL_STATUS,
+                TOOL_EXTEND,
+                TOOL_RESET,
                 TOOL_DESTROY,
                 TOOL_LS,
                 TOOL_JOBS,
@@ -736,6 +815,50 @@ mod tests {
             .as_object()
             .unwrap();
         assert_eq!(upload_props["encoding"]["enum"], json!(["text", "base64"]));
+        let create = tools.iter().find(|t| t.name == TOOL_CREATE).unwrap();
+        let create_props = create
+            .input_schema
+            .get("properties")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert!(create_props.contains_key("network"));
+        let network_schema = &create.input_schema["$defs"]["NetworkMode"]["oneOf"];
+        assert_eq!(network_schema[0]["const"], "public");
+        assert_eq!(network_schema[1]["const"], "none");
+        let reset = tools.iter().find(|t| t.name == TOOL_RESET).unwrap();
+        assert_eq!(
+            reset.annotations.as_ref().and_then(|a| a.destructive_hint),
+            Some(true)
+        );
+        assert_eq!(
+            reset.annotations.as_ref().and_then(|a| a.idempotent_hint),
+            Some(false)
+        );
+        let extend = tools.iter().find(|t| t.name == TOOL_EXTEND).unwrap();
+        assert!(
+            !extend
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint)
+                .unwrap_or(false)
+        );
+        assert_eq!(
+            extend.annotations.as_ref().and_then(|a| a.destructive_hint),
+            Some(false)
+        );
+        assert!(
+            extend
+                .description
+                .as_ref()
+                .unwrap()
+                .contains("INVALID_ARGUMENTS")
+        );
+        let status = tools.iter().find(|t| t.name == TOOL_STATUS).unwrap();
+        assert_eq!(
+            status.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
     }
 
     #[tokio::test]
@@ -749,6 +872,7 @@ mod tests {
         let sandbox_id = created["sandbox_id"].as_str().unwrap().to_owned();
         assert!(created["created"].as_bool().unwrap());
         assert_eq!(created["label"], "task-1");
+        assert_eq!(created["network"], "public");
         assert_eq!(created["limits"]["cpu_limit"], "2");
         assert_eq!(created["idle_ttl_seconds"], 1800);
         assert_eq!(created["max_lifetime_seconds"], 14_400);
@@ -848,6 +972,76 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(failure.code, "INVALID_ARGUMENTS");
+    }
+
+    #[tokio::test]
+    async fn dispatch_network_reset_and_extend_tools() {
+        let (handler, backend) = handler();
+        let failure = handler.dispatch(TOOL_RESET, json!({})).await.err().unwrap();
+        assert_eq!(failure.code, "NO_ACTIVE_SANDBOX");
+
+        let created = handler
+            .dispatch(TOOL_CREATE, json!({"label": "isolated", "network": "none"}))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(created["network"], "none");
+        assert_eq!(created["label"], "isolated");
+        let sandbox_id = created["sandbox_id"].as_str().unwrap().to_owned();
+
+        let existing = handler.dispatch(TOOL_CREATE, json!({})).await.ok().unwrap();
+        assert_eq!(existing["created"], false);
+        assert_eq!(existing["network"], "none");
+        let mismatch = handler
+            .dispatch(TOOL_CREATE, json!({"network": "public"}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(mismatch.code, "NETWORK_MISMATCH");
+        let invalid = handler
+            .dispatch(TOOL_CREATE, json!({"network": "private"}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(invalid.code, "INVALID_ARGUMENTS");
+
+        let status = handler.dispatch(TOOL_STATUS, json!({})).await.ok().unwrap();
+        assert_eq!(status["network"], "none");
+        assert_eq!(status["adopted"], false);
+
+        let extended = handler
+            .dispatch(TOOL_EXTEND, json!({"ttl_secs": 60}))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(extended["sandbox_id"], sandbox_id);
+        assert_eq!(extended["ttl_seconds"], 60);
+        assert!(extended["idle_expires_at"].as_str().is_some());
+        assert!(extended["max_lifetime_expires_at"].as_str().is_some());
+        let too_large = handler
+            .dispatch(TOOL_EXTEND, json!({"ttl_secs": 1801}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(too_large.code, "INVALID_ARGUMENTS");
+        let zero = handler
+            .dispatch(TOOL_EXTEND, json!({"ttl_secs": 0}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(zero.code, "INVALID_ARGUMENTS");
+
+        let reset = handler
+            .dispatch(TOOL_RESET, json!({"sandbox_id": sandbox_id}))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(reset["created"], true);
+        assert_eq!(reset["label"], "isolated");
+        assert_eq!(reset["network"], "none");
+        assert_ne!(reset["sandbox_id"], sandbox_id.as_str());
+        assert_eq!(backend.destroy_calls(), 1);
+        assert_eq!(backend.create_calls(), 2);
     }
 
     #[test]

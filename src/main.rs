@@ -74,6 +74,14 @@ async fn run() -> Result<()> {
     let manager_config = ManagerConfig::from(&config);
     let manager = SandboxManager::new(backend, manager_config, Arc::clone(&metrics));
 
+    // Adopt surviving sandbox pods before binding listeners or serving
+    // /readyz. Retries transient list failures with short backoff, then fails
+    // closed with a non-zero exit.
+    manager
+        .adopt_existing()
+        .await
+        .context("adopt existing sandboxes")?;
+
     let main_listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind {}", config.listen))?;

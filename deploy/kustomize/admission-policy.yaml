@@ -130,6 +130,8 @@ spec:
       message: "sandbox pods must have label app.kubernetes.io/name=sandbox-mcp-sandbox"
     - expression: "has(object.metadata.labels) && 'sandbox-mcp.io/sandbox-id' in object.metadata.labels && object.metadata.labels['sandbox-mcp.io/sandbox-id'] != ''"
       message: "sandbox pods must have a non-empty sandbox-mcp.io/sandbox-id label"
+    - expression: "has(object.metadata.labels) && 'sandbox-mcp.io/network' in object.metadata.labels && object.metadata.labels['sandbox-mcp.io/network'] in ['public', 'none']"
+      message: "sandbox pods must have label sandbox-mcp.io/network set to public or none"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

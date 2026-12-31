@@ -5,12 +5,17 @@ sandboxes on Kubernetes using [gVisor](https://gvisor.dev/).
 
 The project ships `sandbox-mcp`, a small Rust service in your cluster. It creates ephemeral
 `RuntimeClass: gvisor` Pods in a dedicated namespace, exposes a small MCP tool
-surface (`create`, `exec`, `upload`, `download`, `status`, `destroy`, `ls`,
-`jobs`, `kill`), and enforces lifecycle, resource, network, and file-transfer
-limits. `sandbox_exec` supports per-call environment variables, remembered
-working directories, detached background jobs, and full-output logs on
-truncation; `sandbox_download` supports byte-range slicing; `sandbox_ls`
-lists workspace directories. Sandbox Pods
+surface (`create`, `exec`, `upload`, `download`, `status`, `extend`, `reset`,
+`destroy`, `ls`, `jobs`, `kill`), and enforces lifecycle, resource, network,
+and file-transfer limits. Each sandbox has an immutable network mode: `public`
+(default; DNS plus public internet with private/metadata ranges blocked) or
+`none` (no egress at all, including DNS). `sandbox_reset` starts a fresh empty
+sandbox with the same label/network, `sandbox_extend` explicitly extends the
+idle TTL, and surviving sandboxes are re-adopted after a server restart.
+`sandbox_exec` supports per-call environment variables, remembered working
+directories, detached background jobs, and full-output logs on truncation;
+`sandbox_download` supports byte-range slicing; `sandbox_ls` lists workspace
+directories. Sandbox Pods
 never mount the caller's workspace or credentials; files move only through
 explicit bounded upload/download tools.
 
@@ -20,7 +25,7 @@ by any agent framework; any MCP Streamable HTTP client with bearer auth works.
 
 ## Status
 
-Early development (`v0.4.0`). APIs, manifests, and limits may still change.
+Early development (`v0.5.0`). APIs, manifests, and limits may still change.
 
 ## Design at a glance
 
@@ -30,7 +35,13 @@ Early development (`v0.4.0`). APIs, manifests, and limits may still change.
   MCP tool contract. See [docs/backends.md](docs/backends.md).
 - **Ephemeral by default**: one active sandbox slot per server instance, idle
   TTL (default 30 min), hard maximum lifetime (default 4 h), explicit
-  `sandbox_destroy`, and background/orphan cleanup.
+  `sandbox_destroy`, expiry-checked `sandbox_extend`, wipe-only `sandbox_reset`,
+  startup re-adoption of surviving labeled pods, and background/orphan cleanup.
+- **Per-sandbox network mode**: `network: "public"` (default) allows DNS and
+  public internet while excluding private/metadata ranges; `network: "none"`
+  blocks all ingress and egress including DNS. Immutable for the sandbox
+  lifetime and enforced by the pod label `sandbox-mcp.io/network` plus
+  NetworkPolicies.
 - **No implicit trust**: sandbox Pods have no ServiceAccount token, no PVC, no
   host mounts, no privileged mode, no host ports, no env/secret references, no
   image pull secrets, no placement overrides, default DNS, no access to
@@ -43,7 +54,8 @@ Early development (`v0.4.0`). APIs, manifests, and limits may still change.
 - **Fail closed**: a ValidatingAdmissionPolicy enforces the full sandbox Pod
   contract on CREATE and UPDATE, rejecting missing `runtimeClassName: gvisor`,
   host ports, env/secret references, image pull secrets, placement overrides,
-  and non-default DNS. Plain `runc` is never accepted as a fallback.
+  non-default DNS, and missing/invalid `sandbox-mcp.io/network` labels. Plain
+  `runc` is never accepted as a fallback.
 - **Observability**: structured JSON audit logs and Prometheus metrics.
 - **Rust stack**: `tokio`, `axum`, official `rmcp` MCP SDK, `kube`
   (`Api::exec`/`AttachParams`), `k8s-openapi`, `rustls` only.
@@ -63,7 +75,9 @@ sandbox Pod (namespace: sandbox-workloads)
   - root inside gVisor, writable ephemeral rootfs (apt/pip/npm work)
   - /workspace emptyDir 4Gi, /tmp emptyDir 1Gi, 2 CPU / 2Gi RAM limits
   - no ServiceAccount token, no PVC/hostPath/Secret, no privileged mode
-  - NetworkPolicy: no ingress; DNS + public internet only
+  - label `sandbox-mcp.io/network: public|none`
+  - NetworkPolicy: no ingress; `public` = DNS + public internet only,
+    `none` = no egress at all including DNS
 ```
 
 Requests to `/mcp` require a bearer token (constant-time comparison). The
@@ -175,7 +189,9 @@ HTTP endpoints:
 - `POST /mcp` (also `GET`/`DELETE` for MCP stream/session management): bearer
   auth required; Streamable HTTP transport.
 - `GET /healthz`: liveness, no auth, returns `200 {"status":"ok"}`.
-- `GET /readyz`: readiness, no auth, returns `503` while shutting down.
+- `GET /readyz`: readiness, no auth, returns `503` while shutting down. Startup
+  re-adoption runs before listeners serve it; a failed initial list fails
+  startup closed with a non-zero exit.
 - `GET /metrics` on the metrics listener: Prometheus text format.
 
 ## MCP tool contract
@@ -188,11 +204,13 @@ returned as MCP `isError: true` results whose text is JSON:
 
 | Tool | Arguments | Behavior |
 |---|---|---|
-| `sandbox_create` | `label?` (string) | Creates a sandbox if none is active, or returns the active one (`created: false`). Returns `sandbox_id`, `label`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`. |
+| `sandbox_create` | `label?` (string), `network?` (`"public"` \| `"none"`) | Creates a sandbox if none is active, or returns the active one (`created: false`). `network` defaults to `public` for a new sandbox and is immutable for its lifetime; when a sandbox is active, omitting `network` returns it unchanged, passing the same mode returns it, and passing a different mode returns `NETWORK_MISMATCH`. Returns `sandbox_id`, `created`, `label`, `network`, `created_at`, `idle_ttl_seconds`, `max_lifetime_seconds`, `idle_expires_at`, `max_lifetime_expires_at`, and resource `limits`. |
 | `sandbox_exec` | `sandbox_id?`, `command`, `cwd?`, `timeout?`, `env?`, `background?` | Runs `bash -lc <command>` in a fresh shell (filesystem persists). `cwd` defaults to the sandbox's remembered cwd (initially `/workspace`); relative paths resolve against it, absolute paths must stay under `/workspace`, and a successful exec with explicit `cwd` updates the remembered value. `env` adds per-call variables (max 64 vars / 32 KiB total; names match `[A-Za-z_][A-Za-z0-9_]*`; values cannot contain NUL; `HOME`, `TMPDIR`, and `PATH` are reserved and rejected with `INVALID_ARGUMENTS`). Output is capped at 256 KiB combined (stdout+stderr) with a truncation marker; when truncated, the full combined output is saved at `/workspace/.airlock/exec/<exec_id>.log` and returned as relative `log_path`. Default timeout 120 s, max 600 s; timed-out commands are killed. Returns `sandbox_id`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, `truncated`, `stdout_bytes`, `stderr_bytes`, and `log_path` only when truncated. With `background: true`, starts a detached `bash -lc <command>` job (same `cwd`/`env`; omitted `timeout` runs until the sandbox is destroyed) and returns `sandbox_id`, `background: true`, `job_id`, `pid`, `log_path` (`/workspace/.airlock/jobs/<job_id>.log`), `command_preview`, `started_at`, and `timeout_seconds`. |
 | `sandbox_upload` | `sandbox_id?`, `path`, `content`, `encoding?` | Writes a file under `/workspace`. `path` is relative to `/workspace`; absolute paths, `.`/`..`, empty components, symlink escapes, and non-regular targets are rejected. `encoding` is `text` (default) or `base64`. Default max 2 MiB per file (configurable up to 10 MiB); parent directories are created safely. Returns `sandbox_id`, `path`, `size_bytes`, `encoding`. |
 | `sandbox_download` | `sandbox_id?`, `path`, `offset?`, `length?` | Reads a file under `/workspace` (same path limits and symlink rejection). `offset` defaults to 0; `length` is `1..=max_file_bytes` and defaults to reading up to `max_file_bytes` from `offset`. Slices up to the per-call cap are allowed even when the total file is larger; a full download with no `offset`/`length` keeps the `FILE_TOO_LARGE` total-file cap. Offset past the file returns `OUT_OF_RANGE`; offset equal to the file size returns an empty slice. Responses include `offset`, `length`, `total_bytes`, and `eof`. Text files return JSON: `sandbox_id`, `path`, `size_bytes`, `encoding: "text"`, `content`, `offset`, `length`, `total_bytes`, `eof`. Binary files return a metadata text block (`sandbox_id`, `path`, `size_bytes`, `encoding: "base64"`, `mime_type`, `resource_uri`, `offset`, `length`, `total_bytes`, `eof`) plus an MCP embedded resource blob (`type: "resource"`) carrying the returned slice so clients that materialize embedded resources can save it as an attachment without base64 entering the model context. The resource URI stays `sandbox://<sandbox_id>/<path>`. |
-| `sandbox_status` | `sandbox_id?` | Reports `exists`, pod `phase`, `label`, `created_at`, `idle_seconds`, idle/max expiry timestamps, `limits`, and `last_exec` (bounded command preview, exit code, duration, timeout, truncation, outcome). If the Pod disappeared, reports `exists: false` and clears the slot. |
+| `sandbox_status` | `sandbox_id?` | Read-only. Reports `exists`, pod `phase`, `message`, `label`, `network`, `adopted` (true when re-adopted after a server restart), `created_at`, `idle_seconds`, `idle_ttl_seconds`, idle/max expiry timestamps, `limits`, and `last_exec` (bounded command preview, exit code, duration, timeout, truncation, outcome; null after re-adoption until the next exec). If the Pod disappeared, reports `exists: false` and clears the slot. |
+| `sandbox_extend` | `sandbox_id?`, `ttl_secs?` | Explicitly extends the idle TTL and counts as activity without changing the hard max lifetime or workspace. `ttl_secs` defaults to `idle_ttl_seconds` and must be `1..=idle_ttl_seconds` (zero or larger returns `INVALID_ARGUMENTS`); rejected with `SANDBOX_EXPIRED` at/after the max lifetime. Sets `idle_expires_at = min(now + ttl_secs, max_lifetime_expires_at)` and returns `sandbox_id`, `ttl_seconds`, `idle_expires_at`, and `max_lifetime_expires_at`. |
+| `sandbox_reset` | `sandbox_id?` | Destructive wipe-only reset: destroys the active sandbox (explicit reset reason) and creates a fresh empty sandbox with the same `label` and `network`, returning a **new** `sandbox_id` and create-style output (`created: true`, including `network`). `/workspace` is not restored or snapshotted (future work). Returns `NO_ACTIVE_SANDBOX` when no sandbox is active; destroy/create failures are structured errors. |
 | `sandbox_destroy` | `sandbox_id?` | Deletes the sandbox Pod and all processes, background jobs, and files immediately. Idempotent: returns `existed: false, destroyed: false` when nothing matches. |
 | `sandbox_ls` | `sandbox_id?`, `path?`, `long?` | Lists a directory under `/workspace` (default workspace root). Paths are relative to `/workspace`; absolute paths, traversal, and symlink escapes are rejected. Returns up to 1000 entries with `name` and `type` (`file`, `dir`, `symlink`, `other`) plus `truncated`; `long: true` adds `size`, `mode`, and `mtime`. Recorded jobs live under `.airlock/jobs/` and exec truncation logs under `.airlock/exec/`. |
 | `sandbox_jobs` | `sandbox_id?` | Lists persisted background jobs with `job_id`, `pid`, `status` (`running` or `exited`), `exit_code` when finished, `log_path`, bounded `command_preview`, `started_at`, and `timeout_seconds`. Polling counts as sandbox activity. |
@@ -217,25 +235,40 @@ Execution details:
   components from `/workspace` using `O_NOFOLLOW` + directory file descriptors,
   so symlinks created by sandbox code cannot escape the workspace. Download
   slicing stats then reads only the requested byte range.
-- Idle TTL resets on tool activity; in-flight operations prevent idle expiry but
-  never extend the hard maximum lifetime. A background loop destroys expired
-  sandboxes and deletes orphaned labeled Pods left from a previous process.
-- `sandbox_destroy` and shutdown do not wait for long-running exec calls or
-  background jobs; the Pod is deleted and exec streams are cancelled, killing
-  all jobs and processes with it.
+- Idle TTL resets on tool activity; `sandbox_extend` resets it to the requested
+  `ttl_secs` from now (capped by the hard max lifetime). In-flight operations
+  prevent idle expiry but never extend the hard maximum lifetime. A background
+  loop destroys expired sandboxes and deletes orphaned labeled Pods that do not
+  match the active slot.
+- On startup, before `/readyz`, the manager lists managed pods in the sandbox
+  namespace and re-adopts the newest non-terminating Pending/Running pod
+  (single-slot capacity 1), preserving its `sandbox_id`, user label, and
+  network mode. Hard max lifetime stays anchored to the pod creation time;
+  idle expiry resets to `now + idle_ttl`; remembered cwd resets and `last_exec`
+  is null until the next exec. Older excess pods, expired pods, malformed
+  labeled pods, and non-Pending/Running pods are deleted as orphans; terminating
+  pods are ignored. Initial list failures retry with short backoff and then
+  fail startup closed (non-zero exit). Adopted pods missing or carrying an
+  invalid `sandbox-mcp.io/network` label default to `public`.
+- `sandbox_destroy`, `sandbox_reset`, and shutdown do not wait for long-running
+  exec calls or background jobs; the Pod is deleted and exec streams are
+  cancelled, killing all jobs and processes with it.
 
 Limits at a glance: 1 active sandbox; 2 CPU / 2 GiB RAM; 4 GiB `/workspace`,
 1 GiB `/tmp`, ~6 GiB ephemeral-storage; exec 120 s default / 600 s max; output
 256 KiB returned (full log inside sandbox when truncated); files 2 MiB default
 (configurable up to 10 MiB) per call; up to 8 concurrent background jobs per
-sandbox; idle TTL 30 min; max lifetime 4 h.
+sandbox; idle TTL 30 min (extendable per call up to the configured idle TTL);
+max lifetime 4 h; network mode `public` (default) or `none`.
 
 ## Observability
 
 Structured JSON logs go to stdout. Events include `sandbox_created`,
 `sandbox_existing`, `sandbox_destroyed`, `sandbox_destroy_failed`,
 `sandbox_exec`, `sandbox_exec_error`, `sandbox_upload`, `sandbox_download`,
-`sandbox_expired`, `sandbox_orphans_cleaned`, `sandbox_exec_background`,
+`sandbox_expired`, `sandbox_extend`, `sandbox_orphans_cleaned`,
+`sandbox_adopt_list`, `sandbox_adopted`, `sandbox_adopt_complete`,
+`sandbox_adopt_*_deleted`, `sandbox_exec_background`,
 `sandbox_exec_background_error`, `sandbox_jobs`, `sandbox_kill`, `sandbox_ls`,
 `auth_failed`. Exec logs record a bounded single-line command preview, exit
 code, duration, timeout/truncation flags, output byte counts, and the log path
@@ -256,7 +289,7 @@ Prometheus metrics (on the metrics listener):
 | `sandbox_mcp_exec_duration_seconds` | histogram | — |
 | `sandbox_mcp_exec_output_bytes` | histogram | — |
 | `sandbox_mcp_exec_truncated_total` | counter | — |
-| `sandbox_mcp_cleanup_failures_total` | counter | `kind` (`idle_ttl`, `max_lifetime`, `destroy`, `orphan`, `shutdown`) |
+| `sandbox_mcp_cleanup_failures_total` | counter | `kind` (`idle_ttl`, `max_lifetime`, `destroy`, `reset`, `orphan`, `shutdown`) |
 | `sandbox_mcp_file_transfer_total` | counter | `direction`, `outcome` |
 | `sandbox_mcp_file_transfer_bytes_total` | counter | `direction` |
 | `sandbox_mcp_build_info` | gauge | — |
@@ -274,15 +307,21 @@ multi-tenant sandbox service.
   image pull secrets, placement overrides, non-default DNS); do not weaken it
   or deploy the server with RBAC that allows creating Pods outside the sandbox
   namespace.
-- Sandboxes have public internet egress by design (for package installs and
-  downloads). Keep the private/metadata CIDR exclusions in the NetworkPolicy
-  and verify your CNI enforces NetworkPolicy for gVisor Pods.
+- Sandboxes use network mode `public` by default: public internet egress is
+  intentional (for package installs and downloads). Keep the private/metadata
+  CIDR exclusions in the public NetworkPolicy, verify your CNI enforces
+  NetworkPolicy for gVisor Pods, and use `network: "none"` (no egress at all,
+  including DNS) for code that should not reach the network. Network mode is
+  immutable for the sandbox lifetime; use `sandbox_reset` (fresh empty
+  workspace) to change it.
 - The bearer token is a shared secret between the client and `sandbox-mcp`;
   rotate it by updating the Secret and restarting the Deployment. Anyone with
   the token can run commands in the sandbox, so restrict client pods with the
   NetworkPolicy label and keep the token in a Secret.
 - The server is a single-replica design with in-memory sandbox state. Do not
-  scale it to multiple replicas.
+  scale it to multiple replicas. On restart, the newest surviving managed pod
+  is re-adopted and excess pods are deleted; this assumes the configured
+  sandbox namespace is dedicated to this server.
 - Do not place secrets in a sandbox; treat all code and files inside it as
   untrusted. Per-call `env` values and background job logs/metadata stay inside
   the sandbox workspace and are not written to server logs, but they are
@@ -319,7 +358,14 @@ test`; review and run them manually against a test cluster:
   `jq` against a running server.
 - `tests/smoke/admission.sh` checks that the admission policy accepts a valid
   sandbox-shaped Pod (including scheduler binding and a metadata update) and
-  rejects a Pod with each forbidden field.
+  rejects a Pod with each forbidden field, including missing/invalid
+  `sandbox-mcp.io/network` labels.
+- `tests/smoke/network.sh` creates `network: "none"` and `network: "public"`
+  sandboxes through `/mcp` and verifies `none` blocks DNS/public egress while
+  `public` allows it.
+- `tests/smoke/re-adopt.sh` creates a sandbox, restarts the `sandbox-mcp`
+  Deployment, re-initializes the MCP session, and verifies the same sandbox id
+  is re-adopted and still usable.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
