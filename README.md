@@ -30,7 +30,7 @@ by any agent framework; any MCP Streamable HTTP client with bearer auth works.
 
 ## Status
 
-Early development (`v0.7.0`). APIs, manifests, and limits may still change.
+Early development (`v0.7.1`). APIs, manifests, and limits may still change.
 
 ## Design at a glance
 
@@ -340,9 +340,12 @@ Execution details:
   with short backoff and then fail startup closed (non-zero exit). Adopted pods
   missing or carrying an invalid `sandbox-mcp.io/network` label default to
   `public`.
-- `sandbox_destroy`, `sandbox_reset`, and shutdown do not wait for long-running
-  exec calls or background jobs; the Pod is deleted and exec streams are
-  cancelled, killing all jobs and processes with it.
+- `sandbox_destroy` and `sandbox_reset` do not wait for long-running exec calls
+  or background jobs; the Pod is deleted and exec streams are cancelled,
+  killing all jobs and processes with it. Graceful shutdown does **not** delete
+  active sandboxes: they are preserved for startup re-adoption (each Pod remains
+  bounded by `activeDeadlineSeconds`; explicit destroy/reset still removes
+  immediately).
 
 Limits at a glance: up to `max_sandboxes` active sandboxes (default 1, max 16);
 2 CPU / 2 GiB RAM per sandbox; 4 GiB `/workspace`,

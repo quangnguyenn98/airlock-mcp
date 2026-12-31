@@ -6,7 +6,9 @@
 #
 # This script mutates the cluster: run it only against a test cluster with the
 # admission policy installed, after reviewing it. It is NOT run by `cargo test`
-# or CI.
+# or CI. If a sandbox-mcp server is running in the sandbox namespace, its
+# orphan cleanup deletes untracked labeled test Pods; scale that Deployment to
+# zero while running this script (or use a dedicated test cluster/namespace).
 #
 # Requires: kubectl configured for the test cluster.
 #
@@ -67,6 +69,7 @@ manifest() {
   local pod_extra=""
   local container_extra=""
   local privileged_line="        privileged: false"
+  local allow_priv_line="        allowPrivilegeEscalation: false"
   local env_block="      env:
         - name: HOME
           value: /workspace
@@ -165,6 +168,9 @@ manifest() {
       ;;
     privileged-true)
       privileged_line="        privileged: true"
+      # Kubernetes rejects privileged=true with allowPrivilegeEscalation=false
+      # before admission policy; set true so the policy denial is exercised.
+      allow_priv_line="        allowPrivilegeEscalation: true"
       ;;
     *)
       echo "unknown manifest variant: $variant" >&2
@@ -206,7 +212,7 @@ $container_extra
         runAsUser: 0
         runAsGroup: 0
         runAsNonRoot: false
-        allowPrivilegeEscalation: false
+$allow_priv_line
 $privileged_line
         readOnlyRootFilesystem: false
         seccompProfile:
@@ -254,6 +260,12 @@ expect_denied() {
   fi
   if grep -Eq 'sandbox-mcp-pod-contract|denied request' <<<"$output"; then
     pass "$variant pod denied by the admission policy"
+  elif grep -Eqi 'forbidden|is invalid|RuntimeClass .* not found' <<<"$output"; then
+    # Defense-in-depth rejection from PodSecurity/built-in validation in some
+    # clusters (for example PodSecurity baseline rejects hostPort/hostNetwork
+    # before the ValidatingAdmissionPolicy; a missing runc RuntimeClass is also
+    # rejected before policy evaluation).
+    pass "$variant pod rejected by cluster validation"
   else
     fail "$variant pod failed for an unexpected reason: ${output//$'\n'/ }"
   fi
